@@ -234,6 +234,7 @@ struct shell_conf {
 	bool weather;               /* the door out in the real weather (asked for) */
 	int screen_off;             /* minutes untouched before the screen goes dark; 0 never */
 	bool lock_screen_off;       /* and the door comes down as it does */
+	int workspaces;             /* virtual desks: 1 (no desks) to 9 */
 	/* the keyboard and the pointer (input_apply) */
 	bool tap_click;             /* a touchpad: a tap is a click */
 	bool natural_scroll;        /* a touchpad: the page follows the fingers */
@@ -393,6 +394,8 @@ struct desk_idle_hold {
 struct desk_toplevel {
 	struct wl_list link;
 	struct desk_server *server;
+	int ws;          /* which virtual desk it is on (1..ws_count; -1: not ours) */
+	bool live_base_held;   /* the paper put down for it is still under it */
 	bool above;      /* kept in front of the other sheets: a picture-in-picture */
 	struct wlr_xdg_toplevel *xdg_toplevel;
 	struct wlr_xwayland_surface *xsurface;
@@ -626,6 +629,9 @@ struct desk_server {
 	struct wl_listener new_xdg_toplevel;
 	struct wl_listener new_xdg_popup;
 	struct wl_list toplevels;
+	/* the virtual desks: which one is up, and how many there are */
+	int ws_active;
+	int ws_count;
 
 	/* X11 programs: an X server of their own, started the first time one
 	 * connects, whose windows come to us as surfaces like any other */
@@ -2093,9 +2099,44 @@ static void view_set_activated(struct desk_toplevel *view, bool on)
 	wlr_xdg_toplevel_set_activated(view->xdg_toplevel, on);
 }
 
+/* Is this window on the virtual desk that is up? (The input method's own
+ * windows are not on any desk, and are always out.) */
+static bool view_ws_active(const struct desk_toplevel *view)
+{
+	if (view->ime_popup || view->ws < 1) {
+		return true;
+	}
+	return view->ws == view->server->ws_active;
+}
+
+/* Show it if its virtual desk is up: the window itself, or -- folded -- the
+ * packet lying where it was put. */
+static void view_visibility_apply(struct desk_toplevel *view)
+{
+	if (!view->scene_tree) {
+		return;
+	}
+	bool active = view_ws_active(view);
+	bool live = active;
+	if (!view->unmanaged && !view->ime_popup) {
+		live = active && !view->live_base_held
+			&& (view->sheet.phase == SHEET_IDLE || view->ua_on);
+	}
+	wlr_scene_node_set_enabled(&view->scene_tree->node, live);
+	if (!live && view->shadow.node) {
+		wlr_scene_node_set_enabled(&view->shadow.node->node, false);
+	}
+	if (view->sheet.tree && !view->sheet.in_drawer && view->sheet.phase != SHEET_IDLE) {
+		wlr_scene_node_set_enabled(&view->sheet.tree->node, active);
+	}
+}
+
 /* Does it take the keyboard at all? An X window can say it never does. */
 static bool view_takes_keys(const struct desk_toplevel *view)
 {
+	if (!view_ws_active(view)) {
+		return false;
+	}
 #ifdef DESK_HAVE_XWAYLAND
 	if (view->xsurface) {
 		return wlr_xwayland_icccm_input_model(view->xsurface) != WLR_ICCCM_INPUT_MODEL_NONE;
@@ -2159,6 +2200,8 @@ static void paper_tick(struct desk_server *server)
 }
 
 static void focus_toplevel(struct desk_toplevel *toplevel);
+static struct desk_toplevel *view_top_active(struct desk_server *server);
+static void fullscreen_layer_order(struct desk_server *server);
 static void views_above_raise(struct desk_server *server);
 
 /* DESK_SLOW=n: everything that moves takes n times as long, to be
@@ -2506,7 +2549,9 @@ static void sheet_present_body(struct desk_server *server, struct desk_sheet *sh
 	} else if (sheet->tree->node.parent != in) {
 		wlr_scene_node_reparent(&sheet->tree->node, in);
 	}
-	wlr_scene_node_set_enabled(&sheet->tree->node, true);
+	struct desk_toplevel *view;
+	view = wl_container_of(sheet, view, sheet);
+	wlr_scene_node_set_enabled(&sheet->tree->node, view_ws_active(view));
 	scene_put(&sheet->buf, sheet->tree, buffer, 0, 0, (void *)(uintptr_t)DESK_ROLE_SHEET);
 	wlr_scene_buffer_set_dest_size(sheet->buf, fw, fh);
 	wlr_scene_node_set_position(&sheet->tree->node, (int)(x - pad), (int)(y - pad));
@@ -2596,8 +2641,12 @@ static void sheet_tick_one(struct desk_server *server, struct desk_sheet *sheet)
 				wlr_scene_node_set_enabled(&sheet->tree->node, false);
 			}
 			if (sheet->live) {
-				wlr_scene_node_set_enabled(&sheet->live->node, true);
-				wlr_scene_node_raise_to_top(&sheet->live->node);
+				struct desk_toplevel *view;
+				view = wl_container_of(sheet, view, sheet);
+				if (view_ws_active(view)) {
+					wlr_scene_node_set_enabled(&sheet->live->node, true);
+					wlr_scene_node_raise_to_top(&sheet->live->node);
+				}
 			}
 			if (sheet->src) {
 				cairo_surface_destroy(sheet->src);
@@ -8063,8 +8112,10 @@ static int end_timer_cb(void *data)
 	if (console_up(server)) {
 		console_toggle(server);
 	}
-	struct desk_toplevel *view = wl_container_of(server->toplevels.next, view, link);
-	focus_toplevel(view);
+	struct desk_toplevel *view = view_top_active(server);
+	if (view) {
+		focus_toplevel(view);
+	}
 	server_schedule_frames(server);
 	return 0;
 }
@@ -9745,7 +9796,8 @@ static void base_hand_over(struct desk_server *server, struct desk_base *b)
 {
 	struct desk_toplevel *view = b->view;
 	if (view && view->scene_tree) {
-		wlr_scene_node_set_enabled(&view->scene_tree->node, true);
+		view->live_base_held = false;
+		wlr_scene_node_set_enabled(&view->scene_tree->node, view_ws_active(view));
 		wlr_scene_node_raise_to_top(&view->scene_tree->node);
 		views_above_raise(server);
 	}
@@ -9873,6 +9925,7 @@ static void base_after_map(struct desk_server *server, struct desk_toplevel *vie
 		}
 	}
 	if (b->state == BASE_CARRIED || b->state == BASE_OPENING) {
+		view->live_base_held = true;
 		wlr_scene_node_set_enabled(&view->scene_tree->node, false);
 	} else if (b->state == BASE_WAITING) {
 		base_hand_over(server, b);
@@ -10290,6 +10343,7 @@ static void shell_conf_defaults(struct shell_conf *c)
 	c->weather = true;
 	c->screen_off = 10;
 	c->lock_screen_off = true;
+	c->workspaces = 2;
 	c->tap_click = true;
 	c->natural_scroll = false;
 	c->natural_wheel = false;
@@ -10350,6 +10404,16 @@ static bool conf_other(struct shell_conf *c, const char *path, const char *key, 
 			c->bounce = 0.0;
 		} else {
 			wlr_log(WLR_ERROR, "%s: camera_bounce is normal, low or off, not \"%s\"", path, val);
+		}
+		return true;
+	}
+	if (!strcmp(key, "workspaces")) {
+		char *end = NULL;
+		long v = strtol(val, &end, 10);
+		if (end != val && *end == '\0' && v >= 1 && v <= 9) {
+			c->workspaces = (int)v;
+		} else {
+			wlr_log(WLR_ERROR, "%s: workspaces is 1 to 9, not \"%s\"", path, val);
 		}
 		return true;
 	}
@@ -10702,6 +10766,7 @@ static void input_apply(struct desk_server *server);
 static void desk_relayout(struct desk_server *server);
 static void idle_rearm(struct desk_server *server);
 static void om_publish(struct desk_server *server);
+static void workspace_apply(struct desk_server *server);
 
 /* Everything with words on it drawn again in another language: the names
  * of programs read again in it, every kept picture let go, and the desk
@@ -10793,6 +10858,7 @@ static void shell_conf_poll(struct desk_server *server)
 	enum desk_lang was = desk_lang_get();
 	shell_conf_load(c);
 	c->loaded = true;
+	workspace_apply(server);
 	idle_rearm(server);
 	desk_sound_set_level(c->sound);
 	enum desk_lang lang = desk_lang_parse(c->language);
@@ -11622,6 +11688,9 @@ static struct desk_sheet *parked_sheet_at(struct desk_server *server, double px,
 	bool covered = window_under(server);
 	struct desk_toplevel *view;
 	wl_list_for_each(view, &server->toplevels, link) {
+		if (!view_ws_active(view)) {
+			continue;
+		}
 		struct desk_sheet *s = &view->sheet;
 		if (!s->in_drawer && sheet_hit(s, x, y)
 			&& !(covered && s->tree && s->tree->node.parent == server->layer_folded)) {
@@ -12191,7 +12260,8 @@ static void views_above_raise(struct desk_server *server)
 {
 	struct desk_toplevel *v;
 	wl_list_for_each_reverse(v, &server->toplevels, link) {
-		if (v->above && v->scene_tree && v->scene_tree->node.parent == server->layer_win) {
+		if (v->above && v->scene_tree && view_ws_active(v)
+			&& v->scene_tree->node.parent == server->layer_win) {
 			wlr_scene_node_raise_to_top(&v->scene_tree->node);
 		}
 	}
@@ -12216,6 +12286,9 @@ static void focus_toplevel(struct desk_toplevel *toplevel)
 	struct desk_server *server = toplevel->server;
 	if (server->lock_phase != 0) {
 		return;   /* nothing gets the keys while the door is shut */
+	}
+	if (!view_ws_active(toplevel)) {
+		return;   /* it is on a virtual desk that is not up */
 	}
 	struct wlr_seat *seat = server->seat;
 	struct wlr_surface *prev = seat->keyboard_state.focused_surface;
@@ -12258,12 +12331,124 @@ static void focus_next(struct desk_server *server)
 {
 	struct desk_toplevel *view;
 	wl_list_for_each(view, &server->toplevels, link) {
-		if (view->sheet.phase == SHEET_IDLE && view->scene_tree && view_takes_keys(view)) {
+		if (view->sheet.phase == SHEET_IDLE && view->scene_tree && view_ws_active(view)
+			&& view_takes_keys(view)) {
 			focus_toplevel(view);
 			return;
 		}
 	}
 	wlr_seat_keyboard_notify_clear_focus(server->seat);
+}
+
+/* The window on top that is on the virtual desk that is up, and out to be
+ * seen: what a key that means "the window" is for. */
+static struct desk_toplevel *view_top_active(struct desk_server *server)
+{
+	struct desk_toplevel *view;
+	wl_list_for_each(view, &server->toplevels, link) {
+		if (view_ws_active(view) && view->scene_tree && view->scene_tree->node.enabled
+			&& !view->unmanaged && view->sheet.phase == SHEET_IDLE) {
+			return view;
+		}
+	}
+	return NULL;
+}
+
+static void idle_hold_update(struct desk_server *server);
+
+/* Put up another virtual desk: what is on it comes out, what was up goes
+ * away, and the keys go to the one on top of the new one. */
+static void workspace_set(struct desk_server *server, int ws)
+{
+	if (server->ws_count < 1) {
+		server->ws_count = 1;
+	}
+	if (ws < 1 || ws > server->ws_count || ws == server->ws_active) {
+		return;
+	}
+	int was = server->ws_active;
+	server->ws_active = ws;
+	struct desk_toplevel *view;
+	wl_list_for_each(view, &server->toplevels, link) {
+		if (view->ws == was || view->ws == ws || view->ime_popup) {
+			view_visibility_apply(view);
+		}
+	}
+	fullscreen_layer_order(server);
+	views_above_raise(server);
+	struct desk_toplevel *focused = view_of_surface(server,
+		server->seat->keyboard_state.focused_surface);
+	if (focused && !view_ws_active(focused)) {
+		view_set_activated(focused, false);
+		focus_next(server);
+	}
+	if (server->grabbed && !view_ws_active(server->grabbed)) {
+		reset_cursor_mode(server);
+	}
+	idle_hold_update(server);
+	server_schedule_frames(server);
+	wlr_log(WLR_INFO, "virtual desk %d of %d", ws, server->ws_count);
+}
+
+/* Send the window with the keys to another virtual desk, and go there. */
+static void workspace_send(struct desk_server *server, int ws)
+{
+	if (ws < 1 || ws > server->ws_count) {
+		return;
+	}
+	struct desk_toplevel *view = view_of_surface(server,
+		server->seat->keyboard_state.focused_surface);
+	if (!view || view->unmanaged || view->ime_popup || view->ws == ws) {
+		return;
+	}
+	view->ws = ws;
+	view_visibility_apply(view);
+	workspace_set(server, ws);
+}
+
+/* The number of virtual desks changed: no window is left on one that is no
+ * longer there, and the one that is up is still one of them. */
+static void workspace_apply(struct desk_server *server)
+{
+	int n = server->conf.workspaces;
+	n = n < 1 ? 1 : (n > 9 ? 9 : n);
+	bool changed = n != server->ws_count;
+	bool moved = false;
+	if (changed) {
+		server->ws_count = n;
+		if (server->toplevels.next) {
+			struct desk_toplevel *view;
+			wl_list_for_each(view, &server->toplevels, link) {
+				if (view->ws > n) {
+					view->ws = n;
+					view_visibility_apply(view);
+				}
+			}
+		}
+	}
+	if (server->ws_active < 1) {
+		server->ws_active = 1;
+	}
+	if (server->ws_active > n) {
+		server->ws_active = n;
+		moved = true;
+	}
+	if (server->toplevels.next) {
+		struct desk_toplevel *view;
+		wl_list_for_each(view, &server->toplevels, link) {
+			view_visibility_apply(view);
+		}
+	}
+	if (server->idle_holds.next) {
+		idle_hold_update(server);
+	}
+	if ((changed || moved) && server->scene) {
+		fullscreen_layer_order(server);
+		views_above_raise(server);
+	}
+	if (moved) {
+		focus_next(server);
+	}
 }
 
 /* The frame's buffer reaches this far past the paper: only far enough
@@ -12839,7 +13024,7 @@ static void fullscreen_layer_order(struct desk_server *server)
 	bool any = false;
 	struct desk_toplevel *v;
 	wl_list_for_each(v, &server->toplevels, link) {
-		if (v->fullscreen && v->scene_tree) {
+		if (v->fullscreen && v->scene_tree && view_ws_active(v)) {
 			any = true;
 			break;
 		}
@@ -13016,7 +13201,8 @@ static bool curl_wanted(const struct desk_toplevel *view)
 {
 	/* a sheet that draws its own frame has its own controls, where the
 	 * corner would be */
-	return view->scene_tree && view_framed(view) && view->sheet.phase == SHEET_IDLE
+	return view->scene_tree && view->scene_tree->node.enabled && view_ws_active(view)
+		&& view_framed(view) && view->sheet.phase == SHEET_IDLE
 		&& !view->ua_on && view->outer_w > 60 && view->outer_h > 60;
 }
 
@@ -16495,8 +16681,8 @@ static void desk_switch_application(struct desk_server *server)
 {
 	struct desk_toplevel *current = view_of_surface(server,
 		server->seat->keyboard_state.focused_surface);
-	if (!current && !wl_list_empty(&server->toplevels)) {
-		current = wl_container_of(server->toplevels.next, current, link);
+	if (!current || !view_ws_active(current)) {
+		current = view_top_active(server);
 	}
 	struct desk_toplevel *next;
 	wl_list_for_each_reverse(next, &server->toplevels, link) {
@@ -16514,6 +16700,27 @@ static void desk_switch_application(struct desk_server *server)
 	if (current && current->fullscreen) {
 		view_set_fullscreen(current, false);
 	}
+}
+
+/* The number-row key, held with Shift as it usually is for these: the
+ * shifted keysym is what the keyboard sends for it on the usual layouts. */
+static int workspace_digit(xkb_keysym_t sym)
+{
+	if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) {
+		return (int)(sym - XKB_KEY_1) + 1;
+	}
+	switch (sym) {
+	case XKB_KEY_exclam: return 1;
+	case XKB_KEY_at: return 2;
+	case XKB_KEY_numbersign: return 3;
+	case XKB_KEY_dollar: return 4;
+	case XKB_KEY_percent: return 5;
+	case XKB_KEY_asciicircum: return 6;
+	case XKB_KEY_ampersand: return 7;
+	case XKB_KEY_asterisk: return 8;
+	case XKB_KEY_parenleft: return 9;
+	}
+	return 0;
 }
 
 static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint32_t mods)
@@ -16601,6 +16808,15 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 		}
 	}
 	if (mods & WLR_MODIFIER_LOGO) {
+		int ws = workspace_digit(sym);
+		if (ws) {
+			if (mods & WLR_MODIFIER_SHIFT) {
+				workspace_send(server, ws);
+			} else {
+				workspace_set(server, ws);
+			}
+			return true;
+		}
 		switch (sym) {
 		case XKB_KEY_Return:
 			terminal_open();
@@ -16611,9 +16827,11 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 			return true;
 		case XKB_KEY_q:
 		case XKB_KEY_Q:
-			if (!wl_list_empty(&server->toplevels)) {
-				struct desk_toplevel *view = wl_container_of(server->toplevels.next, view, link);
-				view_close(view);
+			{
+				struct desk_toplevel *view = view_top_active(server);
+				if (view) {
+					view_close(view);
+				}
 			}
 			return true;
 		case XKB_KEY_Tab:
@@ -16625,8 +16843,8 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 			if (!shelf_up(server) && !console_up(server) && !post_up(server)) {
 				struct desk_toplevel *v = view_of_surface(server,
 					server->seat->keyboard_state.focused_surface);
-				if (!v && !wl_list_empty(&server->toplevels)) {
-					v = wl_container_of(server->toplevels.next, v, link);
+				if (!v || !view_ws_active(v)) {
+					v = view_top_active(server);
 				}
 				if (v && v->scene_tree && v->sheet.phase == SHEET_IDLE && !v->unmanaged) {
 					view_set_fullscreen(v, !v->fullscreen);
@@ -16635,16 +16853,18 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 			return true;
 		case XKB_KEY_m:
 		case XKB_KEY_M:
-			if (!wl_list_empty(&server->toplevels)) {
+			{
 				struct desk_toplevel *view = view_of_surface(server,
 					server->seat->keyboard_state.focused_surface);
-				if (!view) {
-					view = wl_container_of(server->toplevels.next, view, link);
+				if (!view || !view_ws_active(view)) {
+					view = view_top_active(server);
 				}
-				if (view->fullscreen) {
-					view_set_fullscreen(view, false);
+				if (view) {
+					if (view->fullscreen) {
+						view_set_fullscreen(view, false);
+					}
+					view_fold_toggle(view);
 				}
-				view_fold_toggle(view);
 			}
 			return true;
 		case XKB_KEY_d:
@@ -16676,8 +16896,8 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 		}
 	}
 	if ((mods & WLR_MODIFIER_ALT) && sym == XKB_KEY_F4) {
-		if (!wl_list_empty(&server->toplevels)) {
-			struct desk_toplevel *view = wl_container_of(server->toplevels.next, view, link);
+		struct desk_toplevel *view = view_top_active(server);
+		if (view) {
 			view_close(view);
 		}
 		return true;
@@ -17128,8 +17348,8 @@ static void lock_finish(struct desk_server *server)
 	}
 	/* let in on a day kept: the clock says so */
 	show_for_today(server);
-	if (!wl_list_empty(&server->toplevels)) {
-		struct desk_toplevel *top = wl_container_of(server->toplevels.next, top, link);
+	struct desk_toplevel *top = view_top_active(server);
+	if (top) {
 		focus_toplevel(top);
 	}
 	server_schedule_frames(server);
@@ -17506,7 +17726,13 @@ static bool idle_held(struct desk_server *server)
 			continue;
 		}
 		struct desk_toplevel *view = view_of_surface(server, s);
-		if (!view || view->sheet.phase == SHEET_IDLE) {
+		if (!view) {
+			return true;
+		}
+		if (!view_ws_active(view)) {
+			continue;   /* on a virtual desk that is not up */
+		}
+		if (view->sheet.phase == SHEET_IDLE) {
 			return true;
 		}
 	}
@@ -19043,8 +19269,8 @@ static void show_midnight_check(struct desk_server *server)
 static void screenshot_take(struct desk_server *server, bool window)
 {
 	char cmd[160] = "desk-screenshot";
-	if (window && !wl_list_empty(&server->toplevels)) {
-		struct desk_toplevel *v = wl_container_of(server->toplevels.next, v, link);
+	struct desk_toplevel *v = window ? view_top_active(server) : NULL;
+	if (v) {
 		if (v->scene_tree && v->scene_tree->node.enabled && v->outer_w > 0 && v->outer_h > 0) {
 			snprintf(cmd, sizeof cmd, "desk-screenshot --geometry '%d,%d %dx%d'",
 				v->scene_tree->node.x, v->scene_tree->node.y, v->outer_w, v->outer_h);
@@ -19064,6 +19290,9 @@ static void xdg_request_activate(struct wl_listener *listener, void *data)
 	struct desk_toplevel *view = view_of_surface(server, ev->surface);
 	if (!view || !view->scene_tree || server->lock_phase != 0) {
 		return;
+	}
+	if (!view_ws_active(view) && view->ws >= 1) {
+		workspace_set(server, view->ws);
 	}
 	if (view->sheet.phase != SHEET_IDLE) {
 		sheet_begin_unfold(server, &view->sheet);
@@ -19540,9 +19769,11 @@ static void cad_reset(struct desk_server *server)
 	desk_relayout(server);
 	if (locked(server)) {
 		paint_lock(server);
-	} else if (!wl_list_empty(&server->toplevels)) {
-		struct desk_toplevel *top = wl_container_of(server->toplevels.next, top, link);
-		focus_toplevel(top);
+	} else {
+		struct desk_toplevel *top = view_top_active(server);
+		if (top) {
+			focus_toplevel(top);
+		}
 	}
 	desk_sound_play(DESK_SND_PAPER_SETTLE, 0.0, 0.8, 0.0);
 	server_schedule_frames(server);
@@ -22094,12 +22325,21 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data)
 	struct desk_toplevel *toplevel = wl_container_of(listener, toplevel, map);
 	(void)data;
 	if (toplevel->ime_popup) {
+		toplevel->ws = -1;
 		wlr_scene_node_reparent(&toplevel->scene_tree->node, toplevel->server->layer_xover);
 		ime_window_place(toplevel);
 		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		return;
 	}
 	wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
+	toplevel->ws = toplevel->server->ws_active;
+	if (toplevel->xdg_toplevel->parent) {
+		struct desk_toplevel *parent = view_of_surface(toplevel->server,
+			toplevel->xdg_toplevel->parent->base->surface);
+		if (parent && parent->ws >= 1) {
+			toplevel->ws = parent->ws;
+		}
+	}
 	/* onto the sheet taken out of a binder for it, or the next place down */
 	struct desk_base *b = toplevel->xdg_toplevel->parent ? NULL
 		: base_claim(toplevel->server, toplevel);
@@ -22112,6 +22352,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data)
 	}
 	wlr_scene_node_set_position(&toplevel->scene_tree->node, x, y);
 	wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
+	view_visibility_apply(toplevel);
 	/* A client that never asked for our frame draws its own -- a GTK one
 	 * with a header bar does: it is laid on our paper, or left as it is
 	 * (shell.conf) */
@@ -22697,16 +22938,25 @@ static void xview_map(struct wl_listener *listener, void *data)
 	if (view->scene_tree || !xs->surface) {
 		return;
 	}
+	view->ws = server->ws_active;
+	if (xs->parent && xs->parent->data) {
+		struct desk_toplevel *parent = xs->parent->data;
+		if (parent->ws >= 1) {
+			view->ws = parent->ws;
+		}
+	}
 	view->unmanaged = xview_passing(server, xs);
 	if (view->unmanaged) {
 		view->scene_tree = wlr_scene_tree_create(server->layer_xover);
 		view->surface_tree = wlr_scene_subsurface_tree_create(view->scene_tree, xs->surface);
 		wlr_scene_node_set_position(&view->scene_tree->node, xs->x, xs->y);
+		view_visibility_apply(view);
 		/* never while the door is locked: the keys are the lock's; and
 		 * never the input method's candidates, which say they take the
 		 * keys (IBus's are a "normal" window that accepts input) and took
 		 * them from the text they were for -- which put them away */
 		if (wlr_xwayland_or_surface_wants_focus(xs) && !locked(server)
+			&& view_ws_active(view)
 			&& !ime_window_name(xs->instance) && !ime_window_name(xs->class)) {
 			struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 			wlr_seat_keyboard_notify_enter(server->seat, xs->surface,
@@ -22725,6 +22975,7 @@ static void xview_map(struct wl_listener *listener, void *data)
 	view_paint_chrome(view, iw, ih);
 	xview_place(view);
 	wl_list_insert(&server->toplevels, &view->link);
+	view_visibility_apply(view);
 	view_sync_shadow(view);
 	/* opened out first, so that leaving the whole screen leaves it so */
 	if (xs->maximized_horz || xs->maximized_vert) {
@@ -22912,6 +23163,9 @@ static void xview_request_activate(struct wl_listener *listener, void *data)
 {
 	struct desk_toplevel *view = wl_container_of(listener, view, request_activate);
 	(void)data;
+	if (xview_on_desk(view) && !view_ws_active(view) && view->ws >= 1) {
+		workspace_set(view->server, view->ws);
+	}
 	if (xview_on_desk(view) && view->sheet.phase == SHEET_IDLE) {
 		focus_toplevel(view);
 	}
