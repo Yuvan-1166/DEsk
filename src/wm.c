@@ -970,6 +970,7 @@ struct desk_server {
 	 * a screen-sized picture that has not changed, drawn and handed over
 	 * again, was a slow machine's 65 ms in every 400 taken from the trace. */
 	unsigned wait_room;
+	const void *wait_bg;
 	int wait_w, wait_h;
 	double wait_drawer;
 	/* The binder of notes beside it (agd_*): agd_t 0 out of sight to 1 in;
@@ -2967,6 +2968,14 @@ static void film_hide(struct desk_server *server, int which)
 static void film_play(struct desk_server *server, int which, double t,
 	double *over, int *dx, int *dy)
 {
+	/* The films set out from the first desk. On the second the move is a
+	 * cut, until there are films of its own. */
+	if (server->ws_active > 1) {
+		film_hide(server, which);
+		*over = 1.0;
+		*dx = *dy = 0;
+		return;
+	}
 	double in = clampf_d(t / 0.10, 0.0, 1.0);
 	*over = clampf_d((t - 0.90) / 0.0995, 0.0, 1.0);
 	int frame;
@@ -10764,6 +10773,7 @@ static void shell_conf_put_scale(struct desk_server *server, double scale)
 static void shell_apply_all(struct desk_server *server);
 static void input_apply(struct desk_server *server);
 static void desk_relayout(struct desk_server *server);
+static void desktop_paint(struct desk_server *server);
 static void idle_rearm(struct desk_server *server);
 static void om_publish(struct desk_server *server);
 static void workspace_apply(struct desk_server *server);
@@ -12368,6 +12378,8 @@ static void workspace_set(struct desk_server *server, int ws)
 	}
 	int was = server->ws_active;
 	server->ws_active = ws;
+	bool other_desk = (was > 1) != (ws > 1);
+	desk_room_set_desk(ws);
 	struct desk_toplevel *view;
 	wl_list_for_each(view, &server->toplevels, link) {
 		if (view->ws == was || view->ws == ws || view->ime_popup) {
@@ -12386,6 +12398,9 @@ static void workspace_set(struct desk_server *server, int ws)
 		reset_cursor_mode(server);
 	}
 	idle_hold_update(server);
+	if (other_desk && server->scene && server->desk_w >= 8 && server->desk_h >= 8) {
+		desktop_paint(server);
+	}
 	server_schedule_frames(server);
 	wlr_log(WLR_INFO, "virtual desk %d of %d", ws, server->ws_count);
 }
@@ -12412,6 +12427,7 @@ static void workspace_apply(struct desk_server *server)
 {
 	int n = server->conf.workspaces;
 	n = n < 1 ? 1 : (n > 9 ? 9 : n);
+	desk_room_desks(n > 1 ? 2 : 1);
 	bool changed = n != server->ws_count;
 	bool moved = false;
 	if (changed) {
@@ -12433,6 +12449,7 @@ static void workspace_apply(struct desk_server *server)
 		server->ws_active = n;
 		moved = true;
 	}
+	desk_room_set_desk(server->ws_active);
 	if (server->toplevels.next) {
 		struct desk_toplevel *view;
 		wl_list_for_each(view, &server->toplevels, link) {
@@ -14636,6 +14653,9 @@ static void desktop_paint(struct desk_server *server)
 	desktop_paint_body(server);
 	prof_end();
 	server->wait_room = desk_room_shown(server->desk_w, server->desk_h);
+	struct desk_room_sheets sh;
+	server->wait_bg = desk_room_sheets(server->desk_w, server->desk_h, &sh)
+		? (const void *)sh.background : NULL;
 	server->wait_w = server->desk_w;
 	server->wait_h = server->desk_h;
 	server->wait_drawer = server->drawer_t;
@@ -14645,8 +14665,11 @@ static void desktop_paint(struct desk_server *server)
  * different now (wait_*) */
 static bool desktop_waiting_stale(struct desk_server *server)
 {
+	struct desk_room_sheets sh;
+	const void *bg = desk_room_sheets(server->desk_w, server->desk_h, &sh)
+		? (const void *)sh.background : NULL;
 	return server->wait_w != server->desk_w || server->wait_h != server->desk_h
-		|| server->wait_drawer != server->drawer_t
+		|| server->wait_drawer != server->drawer_t || server->wait_bg != bg
 		|| server->wait_room != desk_room_shown(server->desk_w, server->desk_h);
 }
 
@@ -16542,6 +16565,11 @@ static int tick_cb(void *data)
 			desktop_paint(server);
 			server_schedule_frames(server);
 		}
+	} else if (desktop_waiting_stale(server)) {
+		/* The second desk's sheets landed, or a workspace switched to a
+		 * desk that is ready now: put the one that is up on the screen. */
+		desktop_paint(server);
+		server_schedule_frames(server);
 	}
 	double round_at = monotonic_sec();
 	server->tick_worst = NULL;

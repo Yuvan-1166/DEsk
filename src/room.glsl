@@ -27,6 +27,7 @@ uniform ivec2 u_frame;    /* the whole sheet, in samples */
 uniform vec3 u_eye, u_ww, u_uu, u_vv;
 uniform vec2 u_fov;
 uniform int u_layer;
+uniform int u_desks;
 uniform float u_open, u_cc_out, u_pb_open;
 uniform float u_zf, u_aspect, u_sh_hx, u_hx;
 
@@ -37,6 +38,7 @@ const float M_PI = 3.14159265358979323846;
 #define RM_ZF u_zf
 #define RM_HX u_hx
 #define RM_HX_GROW (u_hx - RM_HX_MIN)
+#define RM_DESK_B_X (2.0 * RM_HX + RM_DESK_GAP)
 #define RM_CC_X0 (-15.20 - RM_HX_GROW)
 #define RM_CC_X1 (-5.10 - RM_HX_GROW)
 #define RM_CC_PLATE_X0 (-15.05 - RM_HX_GROW)
@@ -275,7 +277,12 @@ struct key_light {
 key_light key_at(vec3 p)
 {
 	key_light k;
-	vec3 d = ROOM_LAMP_POS - p;
+	vec3 lp = ROOM_LAMP_POS;
+	/* each desk has its own lamp; use the one nearer this point */
+	if (u_desks > 1 && abs(p.x - RM_DESK_B_X) < abs(p.x)) {
+		lp.x += RM_DESK_B_X;
+	}
+	vec3 d = lp - p;
 	float dist = max(length(d), 0.75);
 	k.dir = d * (1.0 / dist);
 	k.irr = LIT_KEY_IRRADIANCE * (ROOM_LAMP_REF * ROOM_LAMP_REF) / (dist * dist);
@@ -1199,22 +1206,9 @@ bool room_is_drawer(int id)
 		|| id == MID_GADGET_DIAL || id == MID_GADGET_PAPER);
 }
 
-hit3 scene_map(vec3 p)
+hit3 map_desk(vec3 p)
 {
 	hit3 h = hit3(1e9, 0);
-
-	if (u_layer != 2) {
-		float wall_z = (u_layer >= 3) ? (RM_SH_ZB - 0.50) : RM_WALL_Z;
-		h = hmin3(h, hit3(p.y - RM_FLOOR, MID_ROOM_FLOOR));
-		h = hmin3(h, hit3(p.z - wall_z, MID_ROOM_WALL));
-		h = hmin3(h, hit3(sd_box(p - vec3(0.0, RM_FLOOR + 1.10, wall_z + 0.32),
-			vec3(90.0, 1.10, 0.32)), MID_ROOM_SKIRT));
-		if (u_layer == 3) {
-			h = hmin3(h, map_shelf(p));
-		}
-		h = hmin3(h, map_console(p));
-		h = hmin3(h, map_post(p));
-	}
 
 	h = hmin3(h, hit3(sd_round_box(p - vec3(0.0, -RM_TOP_T * 0.5, (RM_ZN + RM_ZF) * 0.5),
 		vec3(RM_HX, RM_TOP_T * 0.5, (RM_ZN - RM_ZF) * 0.5), 0.16), MID_DESK_TOP));
@@ -1238,7 +1232,6 @@ hit3 scene_map(vec3 p)
 		return h;
 	}
 
-	/* the drawer */
 	vec3 dp = p - vec3(0.0, 0.0, room_pull());
 	float cy = (RM_DR_TOP + RM_DR_BOT) * 0.5;
 	float chy = (RM_DR_TOP - RM_DR_BOT) * 0.5;
@@ -1267,6 +1260,37 @@ hit3 scene_map(vec3 p)
 
 	if (u_layer != 2) {
 		h = hmin3(h, drawer_items_map(dp - vec3(0.0, RM_ITEM_Y, RM_ITEM_Z)));
+	}
+	return h;
+}
+
+hit3 scene_map(vec3 p)
+{
+	hit3 h = hit3(1e9, 0);
+
+	if (u_layer != 2) {
+		float wall_z = (u_layer >= 3) ? (RM_SH_ZB - 0.50) : RM_WALL_Z;
+		h = hmin3(h, hit3(p.y - RM_FLOOR, MID_ROOM_FLOOR));
+		h = hmin3(h, hit3(p.z - wall_z, MID_ROOM_WALL));
+		h = hmin3(h, hit3(sd_box(p - vec3(0.0, RM_FLOOR + 1.10, wall_z + 0.32),
+			vec3(90.0, 1.10, 0.32)), MID_ROOM_SKIRT));
+		if (u_layer == 3) {
+			h = hmin3(h, map_shelf(p));
+		}
+	}
+
+	if (u_layer != 2) {
+		h = hmin3(h, map_console(p));
+		h = hmin3(h, map_post(p));
+	}
+	h = hmin3(h, map_desk(p));
+	if (u_desks > 1 && u_layer <= 2) {
+		vec3 pb = p - vec3(RM_DESK_B_X, 0.0, 0.0);
+		if (u_layer == 1) {
+			h = hmin3(h, map_console(pb));
+			h = hmin3(h, map_post(pb));
+		}
+		h = hmin3(h, map_desk(pb));
 	}
 	return h;
 }

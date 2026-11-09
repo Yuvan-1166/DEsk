@@ -51,7 +51,7 @@ One `key = value` per line; `#` starts a comment.
 | `graphics` | `ultra`, `high`, `medium`, `low`, `2d` | `high` (`2d` when the screen is drawn on the CPU) | How much is drawn. |
 | `motion` | `brisk`, `normal`, `gentle` | `normal` | How long movements take. |
 | `camera_bounce` | `normal`, `low`, `off` | `normal` | How far the view swings past and settles. |
-| `workspaces` | `1` to `9` | `2` | Virtual desks. `Super+1..N` goes to one; `Super+Shift+1..N` sends the window with the keys and follows. `1` keeps everything on the one desk. |
+| `workspaces` | `1` to `9` | `2` | Virtual desks. `Super+1..N` goes to one; `Super+Shift+1..N` sends the window with the keys and follows. Workspace 1 is the first desk; 2..N are on the second desk. `1` keeps everything on the one desk. |
 | `language` | `auto`, `en`, `ja`, `zh`, `ko`, `es`, `fr`, `de` | `auto` | The desk's words and the names programs are filed under. `auto` follows `LC_ALL`, `LC_MESSAGES`, `LANG`. |
 | `clock` | `24h`, `12h` | `24h` | |
 | `lights_at_login` | `yes`, `no` | `yes` | The room starts dark and the lamp comes up as it is made. |

@@ -46,6 +46,14 @@ void desk_draw_room(cairo_t *cr, int w, int h, double drawer_open);
  * any, when it lays the bare boards. Its picture changes only with this,
  * the size and the drawer. */
 unsigned desk_room_shown(int screen_w, int screen_h);
+/* How many physical desks the room has (1: the room as it was; 2: a second
+ * desk beside the first for workspaces 2..N). Set before the first room of
+ * a size is traced. */
+void desk_room_desks(int n);
+/* Which desk is on screen: 1 the first, 2..N the second (the workspace
+ * number, as the compositor holds it). The desk sheets follow it; the
+ * views' films are the first desk's and cut on the second. */
+void desk_room_set_desk(int desk);
 /* The same for the Control Panel's view: the serial of the room its set is
  * traced in, 0 until that has landed. What is drawn of the set is drawn for
  * this room, so it is drawn again when this changes (DaeTheDruid, #58). */

@@ -274,6 +274,15 @@ static _Atomic double g_rm_hx = RM_HX_MIN;
 #define RM_HX g_rm_hx
 /* the things at the two back corners move out with the corners */
 #define RM_HX_GROW (g_rm_hx - RM_HX_MIN)
+/* The second desk stands beside the first, its near edge on the same line.
+ * The gap is room for a chair between them and no more. */
+#define RM_DESK_GAP 4.0
+#define RM_DESK_B_X (2.0 * RM_HX + RM_DESK_GAP)
+/* how many desks the room has: one unless workspaces are in use */
+static _Atomic int g_room_desks = 1;
+/* which one the compositor is showing: the first unless a workspace 2..N
+ * is up. Drawing reads it, the compositor writes it. */
+static _Atomic int g_room_desk_b;
 #define RM_ZN 7.2           /* near edge of the top */
 #define RM_TOP_T 0.55       /* thickness of the top board */
 #define RM_FLOOR (-19.0)
@@ -644,6 +653,12 @@ static struct key_light key_at(vec3 p, int kind)
 		rad = LAMP_RADIUS;
 	} else if (kind == ROOM_KIND) {
 		lp = ROOM_LAMP_POS;
+		/* Each desk has its own lamp over it. The nearer desk's is the
+		 * one that lights this point; the other is a room away. */
+		if (atomic_load_explicit(&g_room_desks, memory_order_relaxed) > 1
+			&& fabs(p.x - RM_DESK_B_X) < fabs(p.x)) {
+			lp.x += RM_DESK_B_X;
+		}
 		ref = ROOM_LAMP_REF;
 		rad = ROOM_LAMP_RADIUS;
 	} else {
@@ -2517,28 +2532,11 @@ static int room_is_drawer(int id)
 /* Declared up with the gadgets, which need to know whether the bookcase is
  * in this layer before they decide whether they exist. */
 
-static hit3 map_room(vec3 p)
+/* One desk, in its own coordinates. Desk B is this, moved along the wall;
+ * the wall and the floor it stands on belong to the room and stay put. */
+static hit3 map_desk(vec3 p)
 {
 	hit3 h = { 1e9, 0 };
-
-	if (g_room_layer != 2) {
-		/* The wall stands behind the bookcase when there is one, and behind
-		 * the desk when there is not. Moving it for every layer would change
-		 * what the clock's glass reflects, and the desk sheets have to come
-		 * back bit-identical. */
-		double wall_z = (g_room_layer >= 3) ? (RM_SH_ZB - 0.50) : RM_WALL_Z;
-		h = hmin3(h, (hit3){ p.y - RM_FLOOR, MID_ROOM_FLOOR });
-		h = hmin3(h, (hit3){ p.z - wall_z, MID_ROOM_WALL });
-		h = hmin3(h, (hit3){ sd_box(vsub(p, v3(0, RM_FLOOR + 1.10, wall_z + 0.32)),
-			v3(90.0, 1.10, 0.32)), MID_ROOM_SKIRT });
-		if (g_room_layer == 3) {
-			h = hmin3(h, map_shelf(p));
-		}
-		/* The console and the post box are part of the desk, so they are
-		 * in every view of it. */
-		h = hmin3(h, map_console(p));
-		h = hmin3(h, map_post(p));
-	}
 
 	/* the top board, bullnosed along the front */
 	h = hmin3(h, (hit3){ sd_round_box(vsub(p, v3(0, -RM_TOP_T * 0.5, (RM_ZN + RM_ZF) * 0.5)),
@@ -2598,6 +2596,48 @@ static hit3 map_room(vec3 p)
 
 	if (g_room_layer != 2) {
 		h = hmin3(h, room_items(dp));
+	}
+	return h;
+}
+
+static hit3 map_room(vec3 p)
+{
+	hit3 h = { 1e9, 0 };
+
+	if (g_room_layer != 2) {
+		/* The wall stands behind the bookcase when there is one, and behind
+		 * the desk when there is not. Moving it for every layer would change
+		 * what the clock's glass reflects, and the desk sheets have to come
+		 * back bit-identical. */
+		double wall_z = (g_room_layer >= 3) ? (RM_SH_ZB - 0.50) : RM_WALL_Z;
+		h = hmin3(h, (hit3){ p.y - RM_FLOOR, MID_ROOM_FLOOR });
+		h = hmin3(h, (hit3){ p.z - wall_z, MID_ROOM_WALL });
+		h = hmin3(h, (hit3){ sd_box(vsub(p, v3(0, RM_FLOOR + 1.10, wall_z + 0.32)),
+			v3(90.0, 1.10, 0.32)), MID_ROOM_SKIRT });
+		if (g_room_layer == 3) {
+			h = hmin3(h, map_shelf(p));
+		}
+	}
+
+	/* The console and the post box are part of the first desk, so they are
+	 * in every view of it. */
+	if (g_room_layer != 2) {
+		h = hmin3(h, map_console(p));
+		h = hmin3(h, map_post(p));
+	}
+	h = hmin3(h, map_desk(p));
+	/* The second desk is in its own desk and drawer sheets only. The
+	 * bookcase, the console and the post box are the first desk's views
+	 * and stay as they were; its own console and post box stand on its
+	 * own desk. */
+	if (atomic_load_explicit(&g_room_desks, memory_order_relaxed) > 1
+		&& g_room_layer <= 2) {
+		vec3 pb = vsub(p, v3(RM_DESK_B_X, 0.0, 0.0));
+		if (g_room_layer == 1) {
+			h = hmin3(h, map_console(pb));
+			h = hmin3(h, map_post(pb));
+		}
+		h = hmin3(h, map_desk(pb));
 	}
 	return h;
 }
@@ -4183,6 +4223,8 @@ struct room_render {
 	int w, h;
 	cairo_surface_t *background;
 	cairo_surface_t *drawer;
+	cairo_surface_t *background_b;   /* the second desk, through cam_b */
+	cairo_surface_t *drawer_b;
 	cairo_surface_t *shelf;       /* the bookcase, through the tilted camera */
 	cairo_surface_t *console;     /* the control console, through its own */
 	cairo_surface_t *post;        /* the post box, likewise */
@@ -4194,6 +4236,7 @@ struct room_render {
 	unsigned char *console_ids;   /* 0 case, i+1 control i */
 	unsigned char *post_ids;      /* 0 box, i+1 letter i */
 	struct room_cam cam;
+	struct room_cam cam_b;
 	struct room_cam shelf_cam;
 	struct room_cam console_cam;
 	struct room_cam post_cam;
@@ -4601,7 +4644,7 @@ static void gb_varr(struct glsl_buf *b, const char *name, const vec3 *v, int n)
 	X(GADGET_TENT)
 
 #define ROOM_GLSL_FLOATS(X) \
-	X(RM_HX_MIN) X(RM_ZN) X(RM_TOP_T) X(RM_FLOOR) X(RM_FOV_X_V) \
+	X(RM_HX_MIN) X(RM_DESK_GAP) X(RM_ZN) X(RM_TOP_T) X(RM_FLOOR) X(RM_FOV_X_V) \
 	X(RM_DR_HX) X(RM_DR_TOP) X(RM_DR_BOT) X(RM_DR_FACE) X(RM_DR_BACK) \
 	X(RM_DR_PULL) X(RM_ITEM_Y) X(RM_ITEM_Z) \
 	X(RM_SH_PLINTH_Z) X(RM_SH_CLEAR) X(RM_SH_D) X(RM_SH_SIDE) \
@@ -5184,6 +5227,8 @@ static void room_gpu_uniforms_one(struct desk_gpu *g, const struct room_ctx *ctx
 	float fov[2] = { (float)c->fov_x, (float)c->fov_y };
 	desk_gpu_set(g, "u_fov", fov, 2);
 	desk_gpu_set_int(g, "u_layer", ctx->layer);
+	desk_gpu_set_int(g, "u_desks", atomic_load_explicit(&g_room_desks,
+		memory_order_relaxed));
 	const struct {
 		const char *name;
 		double v;
@@ -5753,6 +5798,10 @@ static cairo_surface_t *room_bake_film(int w, int h, int which)
 	return strip;
 }
 
+/* The second desk's pair of sheets, which is not a "view" in the
+ * shelf/console/post sense but is made after the first desk just the same. */
+#define ROOM_VIEW_DESK_B (1u << DESK_VIEW_COUNT)
+
 /* The desk itself: the two sheets the plan view is made of, and nothing
  * else. This is a quarter of the trace, and it is the whole of what is on
  * screen when the compositor starts, so it goes up on its own. */
@@ -5781,6 +5830,8 @@ static struct room_render *room_render_desk(int w, int h)
 
 	/* both desk sheets through the one camera, with the drawer fully out */
 	room_cam_build((double)w / (double)h, &rr->cam);
+	rr->cam_b = rr->cam;
+	rr->cam_b.eye.x += RM_DESK_B_X;
 	g_room_open = 1.0;
 	/* On the desk the set is always stowed: what the desk view shows of it
 	 * is the ledge, the lamps and the front edge of the panel. */
@@ -5846,6 +5897,30 @@ static void room_render_views(struct room_render *rr)
 	atomic_store(&g_rest_part_w, 0);
 	atomic_store(&g_rest_total_w, 3L * w * h);
 	double t[4];
+
+	/* The second desk, through its own camera. Its two sheets are the same
+	 * pair as the first desk's, moved along the wall; they go up as soon as
+	 * they are traced, so a switch to workspace 2..N has something to land
+	 * on. Until then the first desk stays up. */
+	if (atomic_load_explicit(&g_room_desks, memory_order_relaxed) > 1) {
+		g_room_open = 1.0;
+		g_cc_out = 0.0;
+		g_pb_open = 0.0;
+		rr->background_b = room_bake(1, w, h, &rr->cam_b, NULL);
+		bool bg2_gpu = g_room_last_gpu;
+		g_room_force_cpu = !bg2_gpu;
+		rr->drawer_b = room_bake(2, w, h, &rr->cam_b, NULL);
+		g_room_force_cpu = false;
+		if (bg2_gpu && !g_room_last_gpu) {
+			cairo_surface_destroy(rr->background_b);
+			g_room_force_cpu = true;
+			rr->background_b = room_bake(1, w, h, &rr->cam_b, NULL);
+			g_room_force_cpu = false;
+		}
+		if (!room_stopping()) {
+			room_views_up(rr, ROOM_VIEW_DESK_B);
+		}
+	}
 
 	/* the bookcase through its own camera, tilted up off the desk */
 	t[0] = room_now();
@@ -6073,6 +6148,12 @@ static void room_free(struct room_render *rr)
 	if (rr->drawer) {
 		cairo_surface_destroy(rr->drawer);
 	}
+	if (rr->background_b) {
+		cairo_surface_destroy(rr->background_b);
+	}
+	if (rr->drawer_b) {
+		cairo_surface_destroy(rr->drawer_b);
+	}
 	if (rr->shelf) {
 		cairo_surface_destroy(rr->shelf);
 	}
@@ -6107,7 +6188,7 @@ static pthread_mutex_t g_render_lock = PTHREAD_MUTEX_INITIALIZER;
  * stale one from a build that had a different idea of what is in it would
  * otherwise be read as whatever this build expects. */
 #define ROOM_META_MAGIC 0x4d574b44u   /* "DKWM" */
-#define ROOM_META_VERSION 6u
+#define ROOM_META_VERSION 8u
 
 struct room_meta {
 	unsigned magic, version;
@@ -6117,12 +6198,12 @@ struct room_meta {
 
 /* every baked sheet, and the sidecar that carries the metrics and the
  * three id buffers */
-enum { P_BG = 0, P_DR, P_SH, P_CC, P_PB, P_FM, P_FC, P_FP, P_N };
+enum { P_BG = 0, P_DR, P_BG2, P_DR2, P_SH, P_CC, P_PB, P_FM, P_FC, P_FP, P_N };
 
 static bool room_cache_paths(int w, int h, int hq, int q, char path[P_N][768],
 	char meta[768])
 {
-	static const char *PART[] = { "bg", "dr", "sh", "cc", "pb", "fm", "fc", "fp" };
+	static const char *PART[] = { "bg", "dr", "bg2", "dr2", "sh", "cc", "pb", "fm", "fc", "fp" };
 	char dir[512];
 	if (!icon_cache_dir(dir, sizeof dir)) {
 		return false;
@@ -6158,7 +6239,11 @@ static struct room_render *room_cache_load_desk(int w, int h, int hq, int q)
 		return NULL;
 	}
 	int div = ROOM_Q[q].film_div;
+	bool want_b = atomic_load_explicit(&g_room_desks, memory_order_relaxed) > 1;
 	for (int i = 0; i < P_FM; i++) {
+		if (!want_b && (i == P_BG2 || i == P_DR2)) {
+			continue;
+		}
 		if (access(path[i], R_OK) != 0) {
 			return NULL;
 		}
@@ -6176,13 +6261,22 @@ static struct room_render *room_cache_load_desk(int w, int h, int hq, int q)
 	}
 	cairo_surface_t *bg = cairo_image_surface_create_from_png(path[P_BG]);
 	cairo_surface_t *dr = cairo_image_surface_create_from_png(path[P_DR]);
+	cairo_surface_t *bg2 = want_b ? cairo_image_surface_create_from_png(path[P_BG2]) : NULL;
+	cairo_surface_t *dr2 = want_b ? cairo_image_surface_create_from_png(path[P_DR2]) : NULL;
 	struct room_render *rr = NULL;
-	if (room_png_ok(bg, w, h) && room_png_ok(dr, w, h)) {
+	if (room_png_ok(bg, w, h) && room_png_ok(dr, w, h)
+		&& (!want_b || (room_png_ok(bg2, w, h) && room_png_ok(dr2, w, h)))) {
 		rr = calloc(1, sizeof(*rr));
 	}
 	if (!rr) {
 		cairo_surface_destroy(bg);
 		cairo_surface_destroy(dr);
+		if (bg2) {
+			cairo_surface_destroy(bg2);
+		}
+		if (dr2) {
+			cairo_surface_destroy(dr2);
+		}
 		return NULL;
 	}
 	rr->w = w;
@@ -6190,6 +6284,8 @@ static struct room_render *room_cache_load_desk(int w, int h, int hq, int q)
 	rr->serial = ++g_room_serial;
 	rr->background = bg;
 	rr->drawer = dr;
+	rr->background_b = bg2;
+	rr->drawer_b = dr2;
 	rr->film_div = div;
 	rr->slide = m.slide;
 	rr->edge = m.edge;
@@ -6203,6 +6299,8 @@ static struct room_render *room_cache_load_desk(int w, int h, int hq, int q)
 	room_cam_console((double)w / (double)h, &rr->console_cam);
 	room_cam_post((double)w / (double)h, &rr->post_cam);
 	room_cam_build((double)w / (double)h, &rr->cam);
+	rr->cam_b = rr->cam;
+	rr->cam_b.eye.x += RM_DESK_B_X;
 	return rr;
 }
 
@@ -6277,15 +6375,20 @@ static bool room_png_store(cairo_surface_t *s, const char *path)
 static void room_cache_store(struct room_render *rr, int w, int h, int hq, int q)
 {
 	char path[P_N][768], meta[768];
+	bool want_b = atomic_load_explicit(&g_room_desks, memory_order_relaxed) > 1;
 	if (!rr || !rr->background || !rr->drawer || !rr->shelf || !rr->console || !rr->post
+		|| (want_b && (!rr->background_b || !rr->drawer_b))
 		|| !rr->shelf_ids || !rr->console_ids || !rr->post_ids
 		|| !room_cache_paths(w, h, hq, q, path, meta)) {
 		return;
 	}
-	cairo_surface_t *sheet[P_FM] = { rr->background, rr->drawer, rr->shelf, rr->console,
-		rr->post };
+	cairo_surface_t *sheet[P_FM] = { rr->background, rr->drawer, rr->background_b,
+		rr->drawer_b, rr->shelf, rr->console, rr->post };
 	for (int i = 0; i < P_FM; i++) {
-		if (!room_png_store(sheet[i], path[i])) {
+		if (!want_b && (i == P_BG2 || i == P_DR2)) {
+			continue;
+		}
+		if (!sheet[i] || !room_png_store(sheet[i], path[i])) {
 			return;
 		}
 	}
@@ -6763,7 +6866,7 @@ static void room_build_now(int cw, int ch, int hq, int wcw, int wch, int whq, in
 		room_publish(rr, cw, ch, hq, q);
 		double read1 = room_now();
 		if (room_cache_load_views(rr, cw, ch, hq, tq)) {
-			room_views_up(rr, ROOM_VIEWS_ALL);
+			room_views_up(rr, ROOM_VIEWS_ALL | (rr->background_b ? ROOM_VIEW_DESK_B : 0));
 			double read2 = room_now();
 			int films = room_cache_load_films(rr, hq, tq);
 			room_log("read back %dx%d: the desk in %.2f s, the views in %.2f s, %d of %d "
@@ -6991,6 +7094,15 @@ static struct room_render *room_for(int screen_w, int screen_h)
 
 /* for a view -- the bookcase, the console, the post box -- which is not
  * there yet on the first start of a size until its sheet is traced */
+static struct room_render *room_for_b(int screen_w, int screen_h)
+{
+	int cw, ch, hq;
+	room_reap();
+	room_canon(screen_w, screen_h, &cw, &ch, &hq);
+	struct room_render *rr = room_peek_views(cw, ch, hq, ROOM_VIEW_DESK_B);
+	return rr ? rr : room_any_views(ROOM_VIEW_DESK_B);
+}
+
 static struct room_render *room_for_views(int screen_w, int screen_h, unsigned views)
 {
 	int cw, ch, hq;
@@ -7102,6 +7214,8 @@ bool desk_room_selftest(int w, int h, const char *dir)
 	 * for the corners that move out with a wider one */
 	const char *thx = getenv("DESK_TEST_HX");
 	g_rm_hx = thx && *thx ? fmax(atof(thx), RM_HX_MIN) : RM_HX_MIN;
+	int desks0 = atomic_load_explicit(&g_room_desks, memory_order_relaxed);
+	desk_room_desks(2);
 	printf("device  : %s\n", desk_gpu_name(g));
 	printf("sheet   : %d x %d (%d x %d samples), desk %.1f wide\n\n", w, h,
 		w * ICON_SS, h * ICON_SS, 2.0 * g_rm_hx);
@@ -7110,14 +7224,16 @@ bool desk_room_selftest(int w, int h, const char *dir)
 
 	static const struct {
 		const char *name;
-		int layer, cam;
+		int layer, cam, desk_b;
 		double open, cc, pb;
 	} SHEETS[] = {
-		{ "desk", 1, 0, 1.0, 0.0, 0.0 },
-		{ "drawer", 2, 0, 1.0, 0.0, 0.0 },
-		{ "shelf", 3, 1, 1.0, 0.0, 0.0 },
-		{ "console", 4, 2, 0.0, 1.0, 0.0 },
-		{ "post", 5, 3, 0.0, 0.0, 1.0 },
+		{ "desk", 1, 0, 0, 1.0, 0.0, 0.0 },
+		{ "drawer", 2, 0, 0, 1.0, 0.0, 0.0 },
+		{ "desk-b", 1, 0, 1, 1.0, 0.0, 0.0 },
+		{ "drawer-b", 2, 0, 1, 1.0, 0.0, 0.0 },
+		{ "shelf", 3, 1, 0, 1.0, 0.0, 0.0 },
+		{ "console", 4, 2, 0, 0.0, 1.0, 0.0 },
+		{ "post", 5, 3, 0, 0.0, 0.0, 1.0 },
 	};
 	bool all = true;
 	int hw = w * ICON_SS, hh = h * ICON_SS;
@@ -7132,6 +7248,9 @@ bool desk_room_selftest(int w, int h, const char *dir)
 		case 1: room_cam_shelf(aspect, &cam); break;
 		case 2: room_cam_console(aspect, &cam); break;
 		default: room_cam_post(aspect, &cam); break;
+		}
+		if (SHEETS[k].desk_b) {
+			cam.eye.x += RM_DESK_B_X;
 		}
 		g_room_open = SHEETS[k].open;
 		g_cc_out = SHEETS[k].cc;
@@ -7209,6 +7328,7 @@ bool desk_room_selftest(int w, int h, const char *dir)
 	free(ig);
 	free(ic);
 	room_gpu_end();
+	desk_room_desks(desks0);
 	g_room_open = open0;
 	g_cc_out = cc0;
 	g_pb_open = pb0;
@@ -11005,7 +11125,16 @@ void desk_room_drawer_offset(int screen_h, double open, double scale,
 
 bool desk_room_sheets(int screen_w, int screen_h, struct desk_room_sheets *out)
 {
-	struct room_render *rr = room_for(screen_w, screen_h);
+	struct room_render *rr = NULL;
+	if (atomic_load_explicit(&g_room_desk_b, memory_order_relaxed)) {
+		rr = room_for_b(screen_w, screen_h);
+		if (rr && (!rr->background_b || !rr->drawer_b)) {
+			rr = NULL;
+		}
+	}
+	if (!rr) {
+		rr = room_for(screen_w, screen_h);
+	}
 	if (!desk_scene_ready(screen_w, screen_h)) {
 		/* Nobody asks for the room before they want to draw it, so this is
 		 * where the bake starts. On a worker: the first frame has to be on
@@ -11015,8 +11144,9 @@ bool desk_room_sheets(int screen_w, int screen_h, struct desk_room_sheets *out)
 	if (!rr || !rr->background || !rr->drawer) {
 		return false;
 	}
-	out->background = rr->background;
-	out->drawer = rr->drawer;
+	bool b = rr->background_b && atomic_load_explicit(&g_room_desk_b, memory_order_relaxed);
+	out->background = b ? rr->background_b : rr->background;
+	out->drawer = b ? rr->drawer_b : rr->drawer;
 	out->shelf = room_for_view(screen_w, screen_h, DESK_VIEW_SHELF) == rr ? rr->shelf : NULL;
 	out->w = rr->w;
 	out->h = rr->h;
@@ -12479,6 +12609,11 @@ bool desk_tilt_film(int screen_w, int screen_h, int which, cairo_surface_t **str
 	if (which < 0 || which >= DESK_VIEW_COUNT || !rr || rr->film_div <= 0) {
 		return false;
 	}
+	/* The films were traced setting out from the first desk. From the
+	 * second, the move is a cut until there are films of its own. */
+	if (atomic_load_explicit(&g_room_desk_b, memory_order_relaxed) && rr->background_b) {
+		return false;
+	}
 	/* traced after the views, and put in while they are up: until it is
 	 * there, the move is a cut */
 	cairo_surface_t *s = room_film_get(rr, which);
@@ -12548,8 +12683,14 @@ static double film_crop_gone(double t)
 static bool film_fit(const struct room_render *rr, int which, const struct room_cam *from,
 	double t, int screen_w, int screen_h, double box[4])
 {
+	/* The films are the first desk's; from the second there is nothing to
+	 * fit until it has films of its own. */
+	if (atomic_load_explicit(&g_room_desk_b, memory_order_relaxed) && rr->background_b) {
+		return false;
+	}
 	struct room_cam at;
-	film_cam_at(&rr->cam, film_dst_cam(rr, which), clampf(t, ROOM_TILT_U0, ROOM_TILT_U1), &at);
+	film_cam_at(&rr->cam, film_dst_cam(rr, which),
+		clampf(t, ROOM_TILT_U0, ROOM_TILT_U1), &at);
 	double gone = film_crop_gone(t);
 	double z = rr->shut_zoom + (1.0 - rr->shut_zoom) * gone;
 	double pan = rr->shut_pan * (1.0 - gone);
@@ -23503,6 +23644,26 @@ unsigned desk_room_shown(int screen_w, int screen_h)
 {
 	struct room_render *rr = room_for(screen_w, screen_h);
 	return rr ? rr->serial : 0;
+}
+
+/* How many physical desks the room has. One keeps the room as it was; two
+ * makes the second one as well. Set before the first room of a size is
+ * traced (workspace_apply does); changing it while a room is up takes
+ * effect at the next trace. */
+void desk_room_desks(int n)
+{
+	int want = n > 1 ? 2 : 1;
+	if (atomic_exchange_explicit(&g_room_desks, want, memory_order_relaxed) != want) {
+		room_log("the room has %d desk%s", want, want == 1 ? "" : "s");
+	}
+}
+
+/* Which physical desk is on screen: 1 for the first, 2 for the second. The
+ * compositor sets this when the workspace changes; everything else in the
+ * room follows it. */
+void desk_room_set_desk(int desk)
+{
+	atomic_store_explicit(&g_room_desk_b, desk > 1 ? 1 : 0, memory_order_relaxed);
 }
 
 unsigned desk_console_room(int w, int h)
