@@ -4231,6 +4231,7 @@ struct room_render {
 	cairo_surface_t *film[DESK_VIEW_COUNT];   /* the moves, traced frame by frame; put
 	                               * in after the views are up, so read and
 	                               * written under g_room_lock (room_film_get) */
+	cairo_surface_t *pan;         /* the move between the two desks, likewise */
 	double felt_mid;              /* how lit the drawer's felt is mid-row (0: not yet looked) */
 	unsigned char *shelf_ids;     /* 0 scenery, i+1 binder i */
 	unsigned char *console_ids;   /* 0 case, i+1 control i */
@@ -5714,6 +5715,50 @@ static void room_metrics(struct room_render *rr)
 #define ROOM_TILT_U0 (-0.050)
 #define ROOM_TILT_U1   1.060
 
+/* The move between desks is a translation of the same camera, not an
+ * affine transform of either sheet: parallax in the middle has to be
+ * traced. The interpolation is the one the view films play with. */
+static void film_cam_at(const struct room_cam *plan, const struct room_cam *dst, double e,
+	struct room_cam *c);
+
+static cairo_surface_t *room_bake_pan(int w, int h)
+{
+	if (ROOM_TILT_DIV <= 0) {
+		return NULL;
+	}
+	int fw = w / ROOM_TILT_DIV, fh = h / ROOM_TILT_DIV;
+	if (fw < 16 || fh < 16) {
+		return NULL;
+	}
+	double aspect = (double)w / (double)h;
+	struct room_cam a, b;
+	room_cam_build(aspect, &a);
+	b = a;
+	b.eye.x += RM_DESK_B_X;
+	cairo_surface_t *strip = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+		fw, fh * ROOM_TILT_FRAMES);
+	cairo_t *cr = cairo_create(strip);
+	for (int i = 0; i < ROOM_TILT_FRAMES; i++) {
+		if (room_stopping() || room_superseded()) {
+			break;
+		}
+		double u = ROOM_TILT_U0 + (ROOM_TILT_U1 - ROOM_TILT_U0)
+			* (double)i / (double)(ROOM_TILT_FRAMES - 1);
+		struct room_cam cam;
+		film_cam_at(&a, &b, u, &cam);
+		g_room_open = 0.0;
+		g_cc_out = 0.0;
+		g_pb_open = 0.0;
+		cairo_surface_t *f = room_bake(1, fw, fh, &cam, NULL);
+		cairo_set_source_surface(cr, f, 0, (double)i * fh);
+		cairo_paint(cr);
+		cairo_surface_destroy(f);
+	}
+	cairo_destroy(cr);
+	cairo_surface_flush(strip);
+	return strip;
+}
+
 static void room_cam_lerp(double aspect, double t, int which, struct room_cam *c)
 {
 	struct room_cam plan, dst;
@@ -6168,6 +6213,9 @@ static void room_free(struct room_render *rr)
 			cairo_surface_destroy(rr->film[i]);
 		}
 	}
+	if (rr->pan) {
+		cairo_surface_destroy(rr->pan);
+	}
 	free(rr->shelf_ids);
 	free(rr->console_ids);
 	free(rr->post_ids);
@@ -6198,12 +6246,14 @@ struct room_meta {
 
 /* every baked sheet, and the sidecar that carries the metrics and the
  * three id buffers */
-enum { P_BG = 0, P_DR, P_BG2, P_DR2, P_SH, P_CC, P_PB, P_FM, P_FC, P_FP, P_N };
+enum { P_BG = 0, P_DR, P_BG2, P_DR2, P_SH, P_CC, P_PB, P_FM, P_FC, P_FP,
+	P_PAN, P_N };
 
 static bool room_cache_paths(int w, int h, int hq, int q, char path[P_N][768],
 	char meta[768])
 {
-	static const char *PART[] = { "bg", "dr", "bg2", "dr2", "sh", "cc", "pb", "fm", "fc", "fp" };
+	static const char *PART[] = { "bg", "dr", "bg2", "dr2", "sh", "cc", "pb", "fm", "fc",
+		"fp", "pn" };
 	char dir[512];
 	if (!icon_cache_dir(dir, sizeof dir)) {
 		return false;
@@ -6542,6 +6592,22 @@ static void room_film_put(struct room_render *rr, int which, cairo_surface_t *s)
 	pthread_mutex_unlock(&g_room_lock);
 }
 
+/* The desk-to-desk film, put in while the room may already be on screen. */
+static cairo_surface_t *room_pan_get(struct room_render *rr)
+{
+	pthread_mutex_lock(&g_room_lock);
+	cairo_surface_t *s = rr->pan;
+	pthread_mutex_unlock(&g_room_lock);
+	return s;
+}
+
+static void room_pan_put(struct room_render *rr, cairo_surface_t *s)
+{
+	pthread_mutex_lock(&g_room_lock);
+	rr->pan = s;
+	pthread_mutex_unlock(&g_room_lock);
+}
+
 /* What the screen last asked for (room_warm), and what is being made
  * (room_build_now). When they part -- another size, another level, asked
  * for while this room's films were still to come -- the films are let go
@@ -6589,6 +6655,29 @@ static int room_cache_load_films(struct room_render *rr, int hq, int q)
 		}
 	}
 	return n;
+}
+
+/* The move between desks, if two were asked for when this room was made.
+ * A missing strip is traced later, like a view's film. */
+static bool room_cache_load_pan(struct room_render *rr, int hq, int q)
+{
+	if (atomic_load_explicit(&g_room_desks, memory_order_relaxed) < 2
+		|| !rr->background_b || room_pan_get(rr)) {
+		return false;
+	}
+	char path[P_N][768], meta[768];
+	int w = rr->w, h = rr->h, div = rr->film_div;
+	if (div <= 0 || !room_cache_paths(w, h, hq, q, path, meta)
+		|| access(path[P_PAN], R_OK) != 0) {
+		return false;
+	}
+	cairo_surface_t *s = cairo_image_surface_create_from_png(path[P_PAN]);
+	if (!room_png_ok(s, w / div, (h / div) * ROOM_TILT_FRAMES)) {
+		cairo_surface_destroy(s);
+		return false;
+	}
+	room_pan_put(rr, s);
+	return true;
 }
 
 /* The films of the moves to the three views, once the views are up: each
@@ -6641,6 +6730,38 @@ static bool room_render_films(struct room_render *rr, int hq, int q, double took
 	struct room_cam desk;
 	room_cam_build((double)w / (double)h, &desk);
 	return whole;
+}
+
+/* The desk-to-desk move is wanted sooner than the view films: it is the
+ * way to workspace 2..N, and waits only for the second desk's sheets.
+ * Traced before the view films for that reason. */
+static bool room_render_pan(struct room_render *rr, int hq, int q, double *took)
+{
+	*took = 0.0;
+	if (atomic_load_explicit(&g_room_desks, memory_order_relaxed) < 2
+		|| !rr->background_b || rr->film_div <= 0 || room_pan_get(rr)) {
+		return true;
+	}
+	char path[P_N][768], meta[768];
+	bool keep = room_cache_paths(rr->w, rr->h, hq, q, path, meta);
+	double t0 = room_now();
+	g_room_gentle = true;
+	cairo_surface_t *f = room_bake_pan(rr->w, rr->h);
+	g_room_gentle = false;
+	if (room_stopping() || room_superseded()) {
+		if (f) {
+			cairo_surface_destroy(f);
+		}
+		return false;
+	}
+	*took = room_now() - t0;
+	if (f) {
+		room_pan_put(rr, f);
+		if (keep) {
+			room_png_store(f, path[P_PAN]);
+		}
+	}
+	return true;
 }
 
 /* whether the room is about to be traced on the processor (no GPU to do
@@ -6869,9 +6990,11 @@ static void room_build_now(int cw, int ch, int hq, int wcw, int wch, int whq, in
 			room_views_up(rr, ROOM_VIEWS_ALL | (rr->background_b ? ROOM_VIEW_DESK_B : 0));
 			double read2 = room_now();
 			int films = room_cache_load_films(rr, hq, tq);
+			bool pan = room_cache_load_pan(rr, hq, tq);
 			room_log("read back %dx%d: the desk in %.2f s, the views in %.2f s, %d of %d "
-				"films in %.2f s", cw, ch, read1 - read0, read2 - read1, films,
-				rr->film_div > 0 ? DESK_VIEW_COUNT : 0, room_now() - read2);
+				"films%s in %.2f s", cw, ch, read1 - read0, read2 - read1, films,
+				rr->film_div > 0 ? DESK_VIEW_COUNT : 0, pan ? " and the pan" : "",
+				room_now() - read2);
 		} else {
 			/* the views would not come back: the whole room traced again,
 			 * the one read back up meanwhile */
@@ -6915,6 +7038,14 @@ static void room_build_now(int cw, int ch, int hq, int wcw, int wch, int whq, in
 		}
 	}
 	if (rr && !room_stopping()) {
+		/* The way to the second desk before the views' films: it is the
+		 * move a switch makes, and waits only for the second desk. */
+		double pan_took = 0.0;
+		room_render_pan(rr, hq, tq, &pan_took);
+		if (pan_took > 0.0) {
+			room_log("the move between desks, %dx%d a frame: %.1f s", rr->w / rr->film_div,
+				rr->h / rr->film_div, pan_took);
+		}
 		double took[DESK_VIEW_COUNT];
 		double t0 = room_now();
 		bool whole = room_render_films(rr, hq, tq, took);
@@ -12617,6 +12748,25 @@ bool desk_tilt_film(int screen_w, int screen_h, int which, cairo_surface_t **str
 	/* traced after the views, and put in while they are up: until it is
 	 * there, the move is a cut */
 	cairo_surface_t *s = room_film_get(rr, which);
+	if (!s) {
+		return false;
+	}
+	*strip = s;
+	*frames = ROOM_TILT_FRAMES;
+	*fw = rr->w / rr->film_div;
+	*fh = rr->h / rr->film_div;
+	return true;
+}
+
+bool desk_pan_film(int screen_w, int screen_h, cairo_surface_t **strip,
+	int *frames, int *fw, int *fh)
+{
+	struct room_render *rr = room_for(screen_w, screen_h);
+	if (!rr || rr->film_div <= 0 || !rr->background_b
+		|| atomic_load_explicit(&g_room_desks, memory_order_relaxed) < 2) {
+		return false;
+	}
+	cairo_surface_t *s = room_pan_get(rr);
 	if (!s) {
 		return false;
 	}

@@ -440,6 +440,12 @@ enum { DESK_VIEW_SHELF = 0, DESK_VIEW_CONSOLE, DESK_VIEW_POST,
  * whatever you were looking at. */
 bool desk_tilt_film(int w, int h, int which, cairo_surface_t **strip,
 	int *frames, int *fw, int *fh);
+/* The traced move between the first and second desks. Its frame 0 is the
+ * first desk, the last is the second. Unlike the views' films it is the
+ * whole frame, at the film's reduced size, and is laid over the desk's
+ * sheet with the same zoom and pan. */
+bool desk_pan_film(int w, int h, cairo_surface_t **strip,
+	int *frames, int *fw, int *fh);
 /* Where in that film a position in the move lands: draw frame, then
  * frame + 1 over it at alpha mix. */
 void desk_tilt_at(double t, int frames, int *frame, double *mix);

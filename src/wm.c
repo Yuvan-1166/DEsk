@@ -1051,6 +1051,13 @@ struct desk_server {
 	struct wlr_scene_buffer *film_a[DESK_VIEW_COUNT], *film_b[DESK_VIEW_COUNT];
 	int film_frames[DESK_VIEW_COUNT];
 	int film_fw[DESK_VIEW_COUNT], film_fh[DESK_VIEW_COUNT];
+	/* The move between the two desks, hung on two nodes over the desk's
+	 * layers while it plays: the windows leave with the old desk and those
+	 * of the new one come up when the camera gets there. */
+	struct wlr_scene_buffer *pan_a, *pan_b;
+	int pan_frames, pan_fw, pan_fh;
+	double pan_t, pan_start, pan_dur;
+	int pan_moving, pan_from, pan_to, pan_switched;
 
 	/* Turning to the control console at the back right. cc_t is the same
 	 * kind of thing as shelf_t: 0 at the desk, 1 at the set. */
@@ -2106,6 +2113,11 @@ static bool view_ws_active(const struct desk_toplevel *view)
 {
 	if (view->ime_popup || view->ws < 1) {
 		return true;
+	}
+	/* While the camera moves from one desk to the other there is no desk
+	 * for a window to be on: both sets go with the desk being left. */
+	if (view->server->pan_moving) {
+		return false;
 	}
 	return view->ws == view->server->ws_active;
 }
@@ -12366,6 +12378,212 @@ static struct desk_toplevel *view_top_active(struct desk_server *server)
 
 static void idle_hold_update(struct desk_server *server);
 
+/* The move between desks is a film of the camera sliding along the wall,
+ * traced with the drawer shut, over the desk's own layers and under the
+ * views. It starts with the old desk still on the wallpaper and ends with
+ * the new one painted under it, so the two ends meet the full-size sheets. */
+static void pan_hide(struct desk_server *server)
+{
+	if (server->pan_a) {
+		wlr_scene_node_set_enabled(&server->pan_a->node, false);
+	}
+	if (server->pan_b) {
+		wlr_scene_node_set_enabled(&server->pan_b->node, false);
+	}
+}
+
+static void pan_forget(struct desk_server *server)
+{
+	pan_hide(server);
+	if (server->pan_a) {
+		wlr_scene_node_destroy(&server->pan_a->node);
+		server->pan_a = NULL;
+	}
+	if (server->pan_b) {
+		wlr_scene_node_destroy(&server->pan_b->node);
+		server->pan_b = NULL;
+	}
+	server->pan_frames = 0;
+	server->pan_moving = 0;
+}
+
+static void pan_ensure(struct desk_server *server)
+{
+	if (server->pan_a || server->desk_w < 8 || server->desk_h < 8) {
+		return;
+	}
+	cairo_surface_t *strip;
+	int frames, fw, fh;
+	if (!desk_pan_film(server->desk_w, server->desk_h, &strip, &frames, &fw, &fh)) {
+		return;
+	}
+	int sw = cairo_image_surface_get_width(strip);
+	int sh = cairo_image_surface_get_height(strip);
+	struct desk_buf *buf = buf_create(sw, sh);
+	cairo_set_source_surface(buf->cr, strip, 0, 0);
+	cairo_paint(buf->cr);
+	cairo_surface_flush(buf->surface);
+	prof_upload(sw, sh);
+	server->pan_frames = frames;
+	server->pan_fw = fw;
+	server->pan_fh = fh;
+	/* Over the drawer, the windows and the gadgets under it: while the
+	 * camera is moving there is no desk to put them on. */
+	server->pan_a = scene_new(server->layer_drawer, &buf->base);
+	server->pan_b = scene_new(server->layer_drawer, &buf->base);
+	wlr_buffer_drop(&buf->base);
+	wlr_scene_node_set_enabled(&server->pan_a->node, false);
+	wlr_scene_node_set_enabled(&server->pan_b->node, false);
+	wlr_scene_node_raise_to_top(&server->pan_a->node);
+	wlr_scene_node_raise_to_top(&server->pan_b->node);
+}
+
+static bool pan_can_start(const struct desk_server *server)
+{
+	return server->scene && server->desk_w >= 8 && server->desk_h >= 8
+		&& !server->pan_moving && !server->grabbed
+		&& server->drawer_t <= 0.004 && !server->drawer_moving
+		&& server->shelf_t <= 0.0005 && !server->shelf_moving
+		&& server->cc_t <= 0.0005 && !server->cc_moving
+		&& server->pb_t <= 0.0005 && !server->pb_moving;
+}
+
+/* One keyframe, laid where the desk's sheet is laid at this frame. Both
+ * ends of the film are that sheet, so unlike a move to a view there is no
+ * fitting to do: same box, same zoom and pan, nearest frame crossfaded. */
+static void pan_place(struct desk_server *server, struct wlr_scene_buffer *node,
+	int frame, double opacity)
+{
+	if (!node || frame < 0 || frame >= server->pan_frames
+		|| server->pan_fw < 1 || server->pan_fh < 1) {
+		if (node) {
+			wlr_scene_node_set_enabled(&node->node, false);
+		}
+		return;
+	}
+	struct desk_room_sheets sh;
+	if (!desk_room_sheets(server->desk_w, server->desk_h, &sh)) {
+		wlr_scene_node_set_enabled(&node->node, false);
+		return;
+	}
+	double zoom, pan, t;
+	desk_room_view(server->drawer_t, &sh, &zoom, &pan, &t);
+	int dw = (int)(server->desk_w * zoom + 0.5), dh = (int)(server->desk_h * zoom + 0.5);
+	int ox = (server->desk_w - dw) / 2;
+	int oy = (int)((server->desk_h - dh) / 2 + pan * server->desk_h);
+	struct wlr_fbox src = { 0.0, (double)frame * server->pan_fh,
+		(double)server->pan_fw, (double)server->pan_fh };
+	desk_screen_lay(server, node, src, ox, oy, dw, dh, server->desk_dx, server->desk_dy);
+	wlr_scene_buffer_set_opacity(node, (float)opacity);
+	wlr_scene_node_set_enabled(&node->node, true);
+}
+
+static bool pan_start(struct desk_server *server, int ws)
+{
+	if (!pan_can_start(server)) {
+		return false;
+	}
+	pan_ensure(server);
+	if (!server->pan_a) {
+		return false;
+	}
+	server->pan_from = server->ws_active;
+	server->pan_to = ws;
+	server->pan_switched = 0;
+	server->pan_t = 0.0;
+	server->pan_start = monotonic_sec();
+	server->pan_dur = 0.80;
+	server->pan_moving = 1;
+	/* The windows belong to the desk being left: they go now, and those of
+	 * the one arriving come up when the camera is there (pan_finish). */
+	struct desk_toplevel *view;
+	wl_list_for_each(view, &server->toplevels, link) {
+		view_visibility_apply(view);
+	}
+	server_schedule_frames(server);
+	return true;
+}
+
+static void pan_finish(struct desk_server *server)
+{
+	if (!server->pan_moving) {
+		return;
+	}
+	int was = server->pan_from, ws = server->pan_to;
+	server->pan_moving = 0;
+	pan_hide(server);
+	if (ws < 1) {
+		return;
+	}
+	server->ws_active = ws;
+	desk_room_set_desk(ws);
+	if (!server->pan_switched && server->scene && server->desk_w >= 8
+		&& server->desk_h >= 8) {
+		desktop_paint(server);
+	}
+	server->pan_to = 0;
+	struct desk_toplevel *view;
+	wl_list_for_each(view, &server->toplevels, link) {
+		if (view->ws == was || view->ws == ws || view->ime_popup) {
+			view_visibility_apply(view);
+		}
+	}
+	fullscreen_layer_order(server);
+	views_above_raise(server);
+	struct desk_toplevel *focused = view_of_surface(server,
+		server->seat->keyboard_state.focused_surface);
+	if (focused && !view_ws_active(focused)) {
+		view_set_activated(focused, false);
+		focus_next(server);
+	}
+	if (server->grabbed && !view_ws_active(server->grabbed)) {
+		reset_cursor_mode(server);
+	}
+	idle_hold_update(server);
+	server_schedule_frames(server);
+	wlr_log(WLR_INFO, "virtual desk %d of %d", ws, server->ws_count);
+}
+
+static void pan_tick(struct desk_server *server)
+{
+	if (!server->pan_moving) {
+		return;
+	}
+	double u = clampf_d((monotonic_sec() - server->pan_start) / server->pan_dur, 0, 1);
+	server->pan_t = look_ease(u);
+	int frame;
+	double mix;
+	/* The strip was traced from the first desk to the second. Going back
+	 * plays it the other way, so both ends still meet the full sheet. */
+	double at = server->pan_to > 1 ? server->pan_t : 1.0 - server->pan_t;
+	desk_tilt_at(at, server->pan_frames, &frame, &mix);
+	double in = clampf_d(server->pan_t / 0.10, 0.0, 1.0);
+	double out = clampf_d((server->pan_t - 0.90) / 0.0995, 0.0, 1.0);
+	double alpha = in * (1.0 - out);
+	if (server->soft_render && desk_gfx_level() <= DESK_GFX_LOW) {
+		pan_place(server, server->pan_a, mix > 0.5 ? frame + 1 : frame, alpha);
+		if (server->pan_b) {
+			wlr_scene_node_set_enabled(&server->pan_b->node, false);
+		}
+	} else {
+		pan_place(server, server->pan_a, frame, alpha);
+		pan_place(server, server->pan_b, frame + 1, alpha * mix);
+	}
+	/* Hand over to the full-size sheet of the desk arrived at, under the
+	 * film, at the last tenth: film and sheet both show the same camera
+	 * there, so the fade loses nothing but the low resolution. */
+	if (!server->pan_switched && server->pan_t >= 0.90) {
+		desk_room_set_desk(server->pan_to);
+		desktop_paint(server);
+		server->pan_switched = 1;
+	}
+	if (u >= 1.0) {
+		pan_finish(server);
+		return;
+	}
+	server_schedule_frames(server);
+}
+
 /* Put up another virtual desk: what is on it comes out, what was up goes
  * away, and the keys go to the one on top of the new one. */
 static void workspace_set(struct desk_server *server, int ws)
@@ -12373,12 +12591,17 @@ static void workspace_set(struct desk_server *server, int ws)
 	if (server->ws_count < 1) {
 		server->ws_count = 1;
 	}
-	if (ws < 1 || ws > server->ws_count || ws == server->ws_active) {
+	if (ws < 1 || ws > server->ws_count || ws == server->ws_active || server->pan_moving) {
 		return;
 	}
 	int was = server->ws_active;
-	server->ws_active = ws;
 	bool other_desk = (was > 1) != (ws > 1);
+	if (other_desk && pan_start(server, ws)) {
+		/* The film ends by calling pan_finish, which puts up the windows
+		 * of this desk and takes the keyboard there. */
+		return;
+	}
+	server->ws_active = ws;
 	desk_room_set_desk(ws);
 	struct desk_toplevel *view;
 	wl_list_for_each(view, &server->toplevels, link) {
@@ -14764,6 +14987,13 @@ static void desk_relayout(struct desk_server *server)
 		}
 		server->film_frames[i] = 0;
 	}
+	/* a move across the desks was for the old size, and cannot play now:
+	 * land on the desk it was going to rather than leave the old one up */
+	if (server->pan_moving && server->pan_to > 0) {
+		server->ws_active = server->pan_to;
+		desk_room_set_desk(server->pan_to);
+	}
+	pan_forget(server);
 	/* the traced sheets behind the live overlays: their own size guards
 	 * will notice, but drop them here so nothing is drawn at the old size
 	 * even once */
@@ -14842,7 +15072,15 @@ static void views_prewarm(struct desk_server *server)
 	if (server->warm_step > 7) {
 		/* The films are traced after the views (draw.c), and may come long
 		 * after the steps below went past them: each is taken up on the
-		 * tick after it comes, not on the first move to its view. */
+		 * tick after it comes, not on the first move to it. The move
+		 * between desks goes first: switching worlds is not looking at a
+		 * view. */
+		if (!server->pan_a) {
+			pan_ensure(server);
+			if (server->pan_a) {
+				return;   /* one upload a tick */
+			}
+		}
 		struct wlr_scene_tree *const layer[DESK_VIEW_COUNT] = {
 			[DESK_VIEW_SHELF] = server->layer_shelf,
 			[DESK_VIEW_CONSOLE] = server->layer_console,
@@ -21792,6 +22030,7 @@ static void output_frame_work(struct desk_server *server)
 	throws_tick(server);
 	drawer_tick(server);
 	drawer_slide_tick(server);
+	pan_tick(server);
 	shelf_tick(server);
 	console_tick(server);
 	post_tick(server);
