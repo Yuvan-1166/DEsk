@@ -204,6 +204,11 @@ static const char *const BOUNCE_WORDS[] = { "Normal", "Low", "None", NULL };
 static const char *const BOUNCE_VALS[] = { "normal", "low", "off" };
 static const char *const CLOCK_WORDS[] = { "24-hour", "12-hour", NULL };
 static const char *const CLOCK_VALS[] = { "24h", "12h" };
+static const char *const WORKSPACES_WORDS[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9",
+	NULL };
+static const char *const WORKSPACES_VALS[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+static const char *const WORKSPACE_KEY_WORDS[] = { "Super", "Alt", NULL };
+static const char *const WORKSPACE_KEY_VALS[] = { "super", "alt" };
 static const char *const SOUND_WORDS[] = { "Off", "Quiet", "Normal", NULL };
 static const char *const SOUND_VALS[] = { "off", "quiet", "normal" };
 /* each language in its own words, as a language is always offered */
@@ -336,6 +341,15 @@ static const struct setting SETTINGS[] = {
 		LANG_WORDS, LANG_VALS, 0, NULL },
 	{ S_CHOICE, "clock", "Clock", "The clock on the desk, and the times on letters.",
 		CLOCK_WORDS, CLOCK_VALS, 0, NULL },
+	{ S_CHOICE, "workspaces", "Workspaces",
+		"How many virtual desks there are. 1 stays on the one desk. More than 1 keeps the "
+		"first desk on workspace 1 and puts the rest on a second desk; 1..9 goes there with "
+		"the workspace key.",
+		WORKSPACES_WORDS, WORKSPACES_VALS, 1, NULL },
+	{ S_CHOICE, "workspace_keys", "Workspace keys",
+		"Which key goes with 1..9 to visit a workspace. Add Shift to send the focused "
+		"window there too.",
+		WORKSPACE_KEY_WORDS, WORKSPACE_KEY_VALS, 0, NULL },
 	{ S_CHECK, "lights_at_login", "Bring the lamp up slowly at login",
 		"The room starts dark and the lamp comes up as it is made; the clock counts how far. "
 		"Off, it is lit at once.", NULL, NULL, 1, NULL },
@@ -1034,6 +1048,11 @@ static bool conf_write(const char *path, const char *key, const char *value)
 			"#   motion = brisk | normal | gentle   how long things that move take\n"
 			"#   camera_bounce = normal | low | off the view swinging past and settling\n"
 			"#   clock = 24h | 12h\n"
+			"#   workspaces = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9\n"
+			"#                                      how many virtual desks there are\n"
+			"#   workspace_keys = super | alt        which key goes with 1..9\n"
+			"#   workspace_go_1 = Alt+F2           go to desk 2; _1.._9, off to clear\n"
+			"#   workspace_send_3 = Alt+Shift+F3   send the window to desk 3 and follow\n"
 			"#   language = auto | en | ja | zh | ko | es | fr | de\n"
 			"#                                      the desk's words; auto: the locale's\n"
 			"#   lights_at_login = yes | no         the room starts dark, the lamp comes up\n"

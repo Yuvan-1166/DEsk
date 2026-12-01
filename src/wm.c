@@ -209,6 +209,13 @@ struct desk_sheet {
 	void *hit;
 };
 
+/* One workspace key: a whole chord, or not set so the default applies. */
+struct ws_binding {
+	xkb_keysym_t sym;
+	uint32_t mods;
+	bool set;
+};
+
 /* The shell's own settings (shell.conf): see "the shell's own settings". */
 struct shell_conf {
 	bool paper_all;             /* programs with frames of their own on paper too */
@@ -235,6 +242,8 @@ struct shell_conf {
 	int screen_off;             /* minutes untouched before the screen goes dark; 0 never */
 	bool lock_screen_off;       /* and the door comes down as it does */
 	int workspaces;             /* virtual desks: 1 (no desks) to 9 */
+	int workspace_keys;         /* 0: Super+1..9; 1: Alt+1..9 */
+	struct ws_binding ws_go[10], ws_send[10];   /* 1..9, when set */
 	/* the keyboard and the pointer (input_apply) */
 	bool tap_click;             /* a touchpad: a tap is a click */
 	bool natural_scroll;        /* a touchpad: the page follows the fingers */
@@ -309,6 +318,7 @@ struct desk_base {
 	double taken_at;
 	unsigned seed;
 	pid_t sid;                    /* the session its program was started in, or 0 */
+	int ws;                       /* the virtual desk it was put down on */
 	struct desk_toplevel *view; /* the window that has come to it */
 	struct wlr_scene_buffer *node;
 };
@@ -632,6 +642,7 @@ struct desk_server {
 	/* the virtual desks: which one is up, and how many there are */
 	int ws_active;
 	int ws_count;
+	struct wlr_output *ws_focus_out;   /* the pointer's screen at the switch */
 
 	/* X11 programs: an X server of their own, started the first time one
 	 * connects, whose windows come to us as surfaces like any other */
@@ -647,6 +658,7 @@ struct desk_server {
 
 	struct wlr_cursor *cursor;
 	struct wlr_xcursor_manager *cursor_mgr;
+	double pointer_seen_at;
 	struct wl_listener cursor_motion;
 	struct wl_listener cursor_motion_absolute;
 	struct wl_listener cursor_button;
@@ -1048,9 +1060,9 @@ struct desk_server {
 	/* the traced tilt, hung on two nodes: a frame of the move is two source
 	 * boxes and an opacity, with no cairo and no allocation. One film per
 	 * place on the desk you can turn to look at. */
-	struct wlr_scene_buffer *film_a[DESK_VIEW_COUNT], *film_b[DESK_VIEW_COUNT];
-	int film_frames[DESK_VIEW_COUNT];
-	int film_fw[DESK_VIEW_COUNT], film_fh[DESK_VIEW_COUNT];
+	struct wlr_scene_buffer *film_a[DESK_FILM_COUNT], *film_b[DESK_FILM_COUNT];
+	int film_frames[DESK_FILM_COUNT];
+	int film_fw[DESK_FILM_COUNT], film_fh[DESK_FILM_COUNT];
 	/* The move between the two desks, hung on two nodes over the desk's
 	 * layers while it plays: the windows leave with the old desk and those
 	 * of the new one come up when the camera gets there. */
@@ -1058,6 +1070,17 @@ struct desk_server {
 	int pan_frames, pan_fw, pan_fh;
 	double pan_t, pan_start, pan_dur;
 	int pan_moving, pan_from, pan_to, pan_switched;
+	/* A paper shuffle between workspaces on the same desk: a brief dim
+	 * covers the sheets while the windows change under it. */
+	struct wlr_scene_buffer *ws_fade;
+	double ws_fade_t, ws_fade_start, ws_fade_dur;
+	int ws_fade_moving, ws_fade_from, ws_fade_to, ws_fade_switched;
+	/* The shared views from Desk B cut between films traced from Desk A.
+	 * A sheet of paper over the cut hides the jump without tracing three
+	 * more films through a camera that starts a desk away. */
+	struct wlr_scene_buffer *view_fade;
+	double view_fade_start, view_fade_dur;
+	int view_fade_moving, view_fade_action, view_fade_switched, view_fade_applying;
 
 	/* Turning to the control console at the back right. cc_t is the same
 	 * kind of thing as shelf_t: 0 at the desk, 1 at the set. */
@@ -1834,6 +1857,7 @@ static void prof_report(double now)
 }
 
 static void server_schedule_frames(struct desk_server *server);
+static void clock_publish(struct desk_server *server);
 static void settings_open(void);
 /* more than one screen (see there) */
 static struct wlr_output *first_output(struct desk_server *server);
@@ -2115,8 +2139,9 @@ static bool view_ws_active(const struct desk_toplevel *view)
 		return true;
 	}
 	/* While the camera moves from one desk to the other there is no desk
-	 * for a window to be on: both sets go with the desk being left. */
-	if (view->server->pan_moving) {
+	 * for a window to be on: both sets go with the desk being left. A
+	 * same-desk shuffle likewise puts the sheets away under the paper. */
+	if (view->server->pan_moving || view->server->ws_fade_moving) {
 		return false;
 	}
 	return view->ws == view->server->ws_active;
@@ -2893,6 +2918,20 @@ static bool shelf_up(const struct desk_server *server)
 	return server->shelf_t > 0.0005 || server->shelf_moving;
 }
 
+/* Which of the two films of a view starts where the desk is now. */
+static int film_key_for_view(const struct desk_server *server, int view)
+{
+	return DESK_FILM_KEY(view, server->ws_active > 1);
+}
+
+static bool film_ready(const struct desk_server *server, int view)
+{
+	cairo_surface_t *strip;
+	int frames, fw, fh;
+	return desk_tilt_film(server->desk_w, server->desk_h,
+		film_key_for_view(server, view), &strip, &frames, &fw, &fh);
+}
+
 /* The move is a flipbook on two scene nodes; the settled view -- the shelf
  * with its printed labels, or the console with its needles -- is one cairo
  * buffer repainted only when it changes. */
@@ -2980,14 +3019,6 @@ static void film_hide(struct desk_server *server, int which)
 static void film_play(struct desk_server *server, int which, double t,
 	double *over, int *dx, int *dy)
 {
-	/* The films set out from the first desk. On the second the move is a
-	 * cut, until there are films of its own. */
-	if (server->ws_active > 1) {
-		film_hide(server, which);
-		*over = 1.0;
-		*dx = *dy = 0;
-		return;
-	}
 	double in = clampf_d(t / 0.10, 0.0, 1.0);
 	*over = clampf_d((t - 0.90) / 0.0995, 0.0, 1.0);
 	int frame;
@@ -3394,17 +3425,18 @@ static void paint_shelf_body(struct desk_server *server)
 	if (w < 8 || h < 8) {
 		return;
 	}
+	int film = film_key_for_view(server, DESK_VIEW_SHELF);
 	if (!shelf_up(server)) {
 		if (server->sh_live) {
 			wlr_scene_node_set_enabled(&server->sh_live->node, false);
 		}
-		if (server->film_a[DESK_VIEW_SHELF]) {
-			wlr_scene_node_set_enabled(&server->film_a[DESK_VIEW_SHELF]->node, false);
-			wlr_scene_node_set_enabled(&server->film_b[DESK_VIEW_SHELF]->node, false);
+		if (server->film_a[film]) {
+			wlr_scene_node_set_enabled(&server->film_a[film]->node, false);
+			wlr_scene_node_set_enabled(&server->film_b[film]->node, false);
 		}
 		return;
 	}
-	film_ensure(server, DESK_VIEW_SHELF, server->layer_shelf);
+	film_ensure(server, film, server->layer_shelf);
 	if (!server->sh_live) {
 		server->sh_live = wlr_scene_tree_create(server->layer_shelf);
 		for (int k = 0; k < SH_LAYERS; k++) {
@@ -3544,8 +3576,8 @@ static void paint_shelf_body(struct desk_server *server)
 	wlr_scene_node_set_enabled(&server->sh_live->node, have_view);
 
 	double t = server->shelf_t;
-	if (!server->film_a[DESK_VIEW_SHELF] || (!server->shelf_moving && t >= 0.9995)) {
-		film_hide(server, DESK_VIEW_SHELF);
+	if (!server->film_a[film] || (!server->shelf_moving && t >= 0.9995)) {
+		film_hide(server, film);
 		wlr_scene_node_set_position(&server->sh_live->node, 0, 0);
 		sh_opacity(server, 1.0);
 		return;
@@ -3555,7 +3587,7 @@ static void paint_shelf_body(struct desk_server *server)
 	 * shut is a thing that happens rather than a thing that pops. */
 	double over;
 	int dx, dy;
-	film_play(server, DESK_VIEW_SHELF, t, &over, &dx, &dy);
+	film_play(server, film, t, &over, &dx, &dy);
 	wlr_scene_node_set_position(&server->sh_live->node, dx, dy);
 	sh_opacity(server, have_view ? over : 0.0);
 	wlr_scene_node_set_enabled(&server->sh_live->node, have_view && over > 0.001);
@@ -3585,6 +3617,22 @@ static void drawer_lift_sheet(struct desk_server *server, int i);
 static void drawer_forget(struct desk_server *server, struct desk_sheet *sheet);
 static void console_toggle(struct desk_server *server);
 static void post_toggle(struct desk_server *server);
+enum { VIEW_FADE_SHELF = 1, VIEW_FADE_CONSOLE, VIEW_FADE_POST };
+static bool view_fade_cover(struct desk_server *server, int action)
+{
+	if (!server->scene || server->ws_active <= 1 || server->pan_moving
+		|| server->ws_fade_moving || server->view_fade_moving) {
+		return false;
+	}
+	server->view_fade_action = action;
+	server->view_fade_start = monotonic_sec();
+	server->view_fade_dur = 0.30;
+	server->view_fade_moving = 1;
+	server->view_fade_switched = 0;
+	server->view_fade_applying = 0;
+	server_schedule_frames(server);
+	return true;
+}
 static void card_gone(struct desk_server *server);
 static bool console_dying(const struct desk_server *server);
 static void console_power_reset(struct desk_server *server);
@@ -7506,6 +7554,14 @@ static bool agd_press(struct desk_server *server, double x, double y, uint32_t b
 
 static void shelf_toggle(struct desk_server *server)
 {
+	if (server->pan_moving || server->ws_fade_moving
+		|| (server->view_fade_moving && !server->view_fade_applying)) {
+		return;
+	}
+	if (server->ws_active > 1 && !film_ready(server, DESK_VIEW_SHELF)
+		&& view_fade_cover(server, VIEW_FADE_SHELF)) {
+		return;
+	}
 	/* whatever was pulled out from under the Control Panel goes back */
 	card_gone(server);
 	/* and the calendar or the memo pad, if it was in your hand */
@@ -7802,6 +7858,7 @@ static void paint_console_body(struct desk_server *server)
 	if (w < 8 || h < 8) {
 		return;
 	}
+	int film = film_key_for_view(server, DESK_VIEW_CONSOLE);
 	console_dim_apply(server);
 	if (!console_up(server)) {
 		if (server->cc_live) {
@@ -7810,13 +7867,13 @@ static void paint_console_body(struct desk_server *server)
 		if (server->cc_base) {
 			wlr_scene_node_set_enabled(&server->cc_base->node, false);
 		}
-		if (server->film_a[DESK_VIEW_CONSOLE]) {
-			wlr_scene_node_set_enabled(&server->film_a[DESK_VIEW_CONSOLE]->node, false);
-			wlr_scene_node_set_enabled(&server->film_b[DESK_VIEW_CONSOLE]->node, false);
+		if (server->film_a[film]) {
+			wlr_scene_node_set_enabled(&server->film_a[film]->node, false);
+			wlr_scene_node_set_enabled(&server->film_b[film]->node, false);
 		}
 		return;
 	}
-	film_ensure(server, DESK_VIEW_CONSOLE, server->layer_console);
+	film_ensure(server, film, server->layer_console);
 
 	/* The traced sheet goes up once. Copying a screenful of baked steel
 	 * on every frame was most of what the set cost to look at. Once for a
@@ -7879,8 +7936,8 @@ static void paint_console_body(struct desk_server *server)
 	wlr_scene_node_set_enabled(&server->cc_base->node, have_view);
 
 	double t = server->cc_t;
-	if (!server->film_a[DESK_VIEW_CONSOLE] || (!server->cc_moving && t >= 0.9995)) {
-		film_hide(server, DESK_VIEW_CONSOLE);
+	if (!server->film_a[film] || (!server->cc_moving && t >= 0.9995)) {
+		film_hide(server, film);
 		cc_follow(server, 0, 0);
 		cc_live_opacity(server, 1.0);
 		wlr_scene_buffer_set_opacity(server->cc_base, 1.0f);
@@ -7888,7 +7945,7 @@ static void paint_console_body(struct desk_server *server)
 	}
 	double over;
 	int dx, dy;
-	film_play(server, DESK_VIEW_CONSOLE, t, &over, &dx, &dy);
+	film_play(server, film, t, &over, &dx, &dy);
 	cc_follow(server, dx, dy);
 	cc_live_opacity(server, have_view ? over : 0.0);
 	if (server->cc_live) {
@@ -7907,6 +7964,14 @@ static void paint_console(struct desk_server *server)
 
 static void console_toggle(struct desk_server *server)
 {
+	if (server->pan_moving || server->ws_fade_moving
+		|| (server->view_fade_moving && !server->view_fade_applying)) {
+		return;
+	}
+	if (server->ws_active > 1 && !film_ready(server, DESK_VIEW_CONSOLE)
+		&& view_fade_cover(server, VIEW_FADE_CONSOLE)) {
+		return;
+	}
 	/* whatever was pulled out from under the Control Panel goes back */
 	card_gone(server);
 	if (server->cc_t < 0.5
@@ -8626,6 +8691,7 @@ static void paint_post_body(struct desk_server *server)
 	if (w < 8 || h < 8) {
 		return;
 	}
+	int film = film_key_for_view(server, DESK_VIEW_POST);
 	if (!post_up(server)) {
 		if (server->pb_sprite.node) {
 			wlr_scene_node_set_enabled(&server->pb_sprite.node->node, false);
@@ -8633,13 +8699,13 @@ static void paint_post_body(struct desk_server *server)
 		if (server->pb_base) {
 			wlr_scene_node_set_enabled(&server->pb_base->node, false);
 		}
-		if (server->film_a[DESK_VIEW_POST]) {
-			wlr_scene_node_set_enabled(&server->film_a[DESK_VIEW_POST]->node, false);
-			wlr_scene_node_set_enabled(&server->film_b[DESK_VIEW_POST]->node, false);
+		if (server->film_a[film]) {
+			wlr_scene_node_set_enabled(&server->film_a[film]->node, false);
+			wlr_scene_node_set_enabled(&server->film_b[film]->node, false);
 		}
 		return;
 	}
-	film_ensure(server, DESK_VIEW_POST, server->layer_post);
+	film_ensure(server, film, server->layer_post);
 
 	if (!server->pb_base || server->pb_base_w != w || server->pb_base_h != h) {
 		struct desk_buf *bb = buf_create(w, h);
@@ -8703,8 +8769,8 @@ static void paint_post_body(struct desk_server *server)
 	wlr_scene_node_set_enabled(&server->pb_base->node, server->pb_t > 0.70);
 
 	double t = server->pb_t;
-	if (!server->film_a[DESK_VIEW_POST] || (!server->pb_moving && t >= 0.9995)) {
-		film_hide(server, DESK_VIEW_POST);
+	if (!server->film_a[film] || (!server->pb_moving && t >= 0.9995)) {
+		film_hide(server, film);
 		pb_follow(server, 0, 0);
 		if (server->pb_sprite.node) {
 			wlr_scene_buffer_set_opacity(server->pb_sprite.node, 1.0f);
@@ -8714,7 +8780,7 @@ static void paint_post_body(struct desk_server *server)
 	}
 	double over;
 	int dx, dy;
-	film_play(server, DESK_VIEW_POST, t, &over, &dx, &dy);
+	film_play(server, film, t, &over, &dx, &dy);
 	pb_follow(server, dx, dy);
 	double a = server->pb_fly_on ? 1.0 : over;
 	if (server->pb_sprite.node) {
@@ -9290,6 +9356,14 @@ static void post_take(struct desk_server *server, int idx)
 
 static void post_toggle(struct desk_server *server)
 {
+	if (server->pan_moving || server->ws_fade_moving
+		|| (server->view_fade_moving && !server->view_fade_applying)) {
+		return;
+	}
+	if (server->ws_active > 1 && !film_ready(server, DESK_VIEW_POST)
+		&& view_fade_cover(server, VIEW_FADE_POST)) {
+		return;
+	}
 	/* whatever was pulled out from under the Control Panel goes back */
 	card_gone(server);
 	if (server->pb_t < 0.5
@@ -9351,6 +9425,10 @@ static void post_tick(struct desk_server *server)
 
 static void drawer_toggle(struct desk_server *server)
 {
+	if (server->pan_moving || server->ws_fade_moving
+		|| (server->view_fade_moving && !server->view_fade_applying)) {
+		return;
+	}
 	/* whatever was pulled out from under the Control Panel goes back */
 	card_gone(server);
 	double now = monotonic_sec();
@@ -9664,6 +9742,9 @@ static cairo_surface_t *view_snapshot(struct desk_toplevel *view)
 }
 
 static void focus_next(struct desk_server *server);
+static void focus_workspace(struct desk_server *server);
+static struct wlr_output *screen_at(struct desk_server *server, double x, double y);
+static struct wlr_output *view_screen(struct desk_toplevel *view);
 
 /* ---- a sheet taken out of a binder ---------------------------------
  *
@@ -9783,6 +9864,7 @@ static int base_new(struct desk_server *server, const struct desk_app *app,
 	snprintf(b->name, sizeof b->name, "%s", app->name);
 	b->seed = app->seed;
 	b->sid = 0;
+	b->ws = server->ws_active;
 	b->view = NULL;
 	b->state = BASE_CARRIED;
 	b->at = monotonic_sec();
@@ -9809,7 +9891,7 @@ static void base_paint(struct desk_server *server, struct desk_base *b, double o
 		wlr_scene_node_raise_to_top(&b->node->node);
 		views_above_raise(server);
 	}
-	wlr_scene_node_set_enabled(&b->node->node, true);
+	wlr_scene_node_set_enabled(&b->node->node, b->ws == server->ws_active);
 }
 
 /* The window that has come to it is let out, and the sheet goes. */
@@ -9880,9 +9962,13 @@ static struct desk_base *base_claim(struct desk_server *server, struct desk_topl
 	pid_t sid = view_session(view);
 	struct desk_base *best = NULL, *lone = NULL, *ours = NULL;
 	int young = 0;
+	int ws = view->ws >= 1 ? view->ws : server->ws_active;
 	for (int i = 0; i < DESK_BASES; i++) {
 		struct desk_base *b = &server->bases[i];
 		if (b->state == BASE_FREE || b->state == BASE_GOING || b->view) {
+			continue;
+		}
+		if (b->ws != ws) {
 			continue;
 		}
 		if (sid > 0 && b->sid == sid) {
@@ -9949,7 +10035,11 @@ static void base_after_map(struct desk_server *server, struct desk_toplevel *vie
 		view->live_base_held = true;
 		wlr_scene_node_set_enabled(&view->scene_tree->node, false);
 	} else if (b->state == BASE_WAITING) {
-		base_hand_over(server, b);
+		if (b->ws == server->ws_active) {
+			base_hand_over(server, b);
+		} else if (view->scene_tree) {
+			wlr_scene_node_set_enabled(&view->scene_tree->node, false);
+		}
 	}
 }
 
@@ -10043,12 +10133,43 @@ static void take_draw(cairo_t *cr, int w, int h, void *data)
 	desk_set_paint_origin(0, 0);
 }
 
+static void base_visibility_apply(struct desk_server *server)
+{
+	for (int i = 0; i < DESK_BASES; i++) {
+		struct desk_base *b = &server->bases[i];
+		if (b->state == BASE_FREE || !b->node) {
+			continue;
+		}
+		bool on = !server->pan_moving && !server->ws_fade_moving
+			&& b->ws == server->ws_active;
+		wlr_scene_node_set_enabled(&b->node->node, on);
+		if (!b->view || b->view->live_base_held || !b->view->scene_tree) {
+			continue;
+		}
+		if (b->state == BASE_WAITING && on) {
+			base_hand_over(server, b);
+		} else if (b->state == BASE_WAITING) {
+			wlr_scene_node_set_enabled(&b->view->scene_tree->node, false);
+		}
+	}
+	if (server->take.base >= 0) {
+		struct desk_base *b = &server->bases[server->take.base];
+		if (server->take.sp.node) {
+			wlr_scene_node_set_enabled(&server->take.sp.node->node,
+				!server->pan_moving && !server->ws_fade_moving
+				&& b->ws == server->ws_active);
+		}
+	}
+}
+
 /* Once a frame: the sheet in the hand, and the sheets on the desk. */
 static void take_tick(struct desk_server *server)
 {
 	double now = monotonic_sec();
 	if (server->take.base >= 0) {
 		struct desk_base *b = &server->bases[server->take.base];
+		bool on = !server->pan_moving && !server->ws_fade_moving
+			&& b->ws == server->ws_active;
 		if (!server->take.turned && now >= server->take.turn_at) {
 			/* and back round to the desk with it */
 			server->take.turned = true;
@@ -10082,7 +10203,7 @@ static void take_tick(struct desk_server *server)
 			b->at = now;
 			base_paint(server, b, 0.0);
 			/* (heard as it goes down: asked for when you turned) */
-		} else {
+		} else if (on) {
 			struct take_args a;
 			take_pose_at(server, u, &a.p);
 			a.face = b->face;
@@ -10093,6 +10214,8 @@ static void take_tick(struct desk_server *server)
 			a.box[2] = (r + m) * 2.0;
 			a.box[3] = (r + m) * 2.0;
 			sprite_paint(server, &server->take.sp, server->layer_top, a.box, take_draw, &a);
+		} else if (server->take.sp.node) {
+			wlr_scene_node_set_enabled(&server->take.sp.node->node, false);
 		}
 		server_schedule_frames(server);
 	}
@@ -10104,8 +10227,10 @@ static void take_tick(struct desk_server *server)
 			if (u >= 1.0) {
 				b->state = BASE_WAITING;
 				b->at = now;
-				if (b->view) {
+				if (b->view && b->ws == server->ws_active) {
 					base_hand_over(server, b);
+				} else if (b->view && b->view->scene_tree) {
+					wlr_scene_node_set_enabled(&b->view->scene_tree->node, false);
 				}
 			}
 			server_schedule_frames(server);
@@ -10338,6 +10463,125 @@ static char *conf_trim(char *s)
 	return s;
 }
 
+static char *binding_trim(char *s)
+{
+	while (*s && isspace((unsigned char)*s)) {
+		s++;
+	}
+	size_t n = strlen(s);
+	while (n > 0 && isspace((unsigned char)s[n - 1])) {
+		s[--n] = '\0';
+	}
+	return s;
+}
+
+static uint32_t ws_mod_from_name(const char *name)
+{
+	if (!strcasecmp(name, "shift")) {
+		return WLR_MODIFIER_SHIFT;
+	}
+	if (!strcasecmp(name, "ctrl") || !strcasecmp(name, "control")) {
+		return WLR_MODIFIER_CTRL;
+	}
+	if (!strcasecmp(name, "alt") || !strcasecmp(name, "option")
+		|| !strcasecmp(name, "mod1")) {
+		return WLR_MODIFIER_ALT;
+	}
+	if (!strcasecmp(name, "super") || !strcasecmp(name, "logo")
+		|| !strcasecmp(name, "meta") || !strcasecmp(name, "win")
+		|| !strcasecmp(name, "mod4")) {
+		return WLR_MODIFIER_LOGO;
+	}
+	if (!strcasecmp(name, "caps") || !strcasecmp(name, "capslock")) {
+		return WLR_MODIFIER_CAPS;
+	}
+	if (!strcasecmp(name, "num") || !strcasecmp(name, "numlock")
+		|| !strcasecmp(name, "mod2")) {
+		return WLR_MODIFIER_MOD2;
+	}
+	if (!strcasecmp(name, "mod3")) {
+		return WLR_MODIFIER_MOD3;
+	}
+	if (!strcasecmp(name, "mod5")) {
+		return WLR_MODIFIER_MOD5;
+	}
+	return 0;
+}
+
+static bool ws_parse_binding(const char *path, const char *key, const char *val,
+	struct ws_binding *out)
+{
+	out->set = false;
+	if (!strcasecmp(val, "off") || !strcasecmp(val, "none") || !strcasecmp(val, "no")) {
+		return true;
+	}
+	char buf[160];
+	if (strlen(val) >= sizeof buf) {
+		wlr_log(WLR_ERROR, "%s: %s is too long, not a key such as Super+1", path, key);
+		return true;
+	}
+	snprintf(buf, sizeof buf, "%s", val);
+	char *parts[8];
+	int n = 0;
+	char *save = NULL;
+	for (char *p = strtok_r(buf, "+", &save); p; p = strtok_r(NULL, "+", &save)) {
+		p = binding_trim(p);
+		if (!*p || n == (int)(sizeof parts / sizeof parts[0])) {
+			wlr_log(WLR_ERROR, "%s: %s is not a key such as Super+1", path, key);
+			return true;
+		}
+		parts[n++] = p;
+	}
+	if (n < 1) {
+		wlr_log(WLR_ERROR, "%s: %s is not a key such as Super+1", path, key);
+		return true;
+	}
+	xkb_keysym_t sym = xkb_keysym_from_name(parts[n - 1], XKB_KEYSYM_CASE_INSENSITIVE);
+	if (sym == XKB_KEY_NoSymbol) {
+		wlr_log(WLR_ERROR, "%s: %s has an unknown key \"%s\"", path, key, parts[n - 1]);
+		return true;
+	}
+	uint32_t mods = 0;
+	for (int i = 0; i < n - 1; i++) {
+		uint32_t m = ws_mod_from_name(parts[i]);
+		if (!m) {
+			wlr_log(WLR_ERROR, "%s: %s has an unknown modifier \"%s\" in \"%s\"", path,
+				key, parts[i], val);
+			return true;
+		}
+		mods |= m;
+	}
+	out->sym = sym;
+	out->mods = mods;
+	out->set = true;
+	return true;
+}
+
+static bool ws_binding_match(const struct ws_binding *b, xkb_keysym_t sym, uint32_t mods)
+{
+	if (!b->set || b->mods != mods) {
+		return false;
+	}
+	if (b->sym == sym) {
+		return true;
+	}
+	/* A letter is the same key whichever case named it; the digits get a
+	 * shifted face on most layouts, and either face is the same key. */
+	if (b->sym >= XKB_KEY_A && b->sym <= XKB_KEY_Z) {
+		return b->sym + (XKB_KEY_a - XKB_KEY_A) == sym;
+	}
+	if (b->sym >= XKB_KEY_a && b->sym <= XKB_KEY_z) {
+		return b->sym - (XKB_KEY_a - XKB_KEY_A) == sym;
+	}
+	if (b->sym >= XKB_KEY_1 && b->sym <= XKB_KEY_9) {
+		static const xkb_keysym_t SHIFTED[] = { XKB_KEY_exclam, XKB_KEY_at,
+			XKB_KEY_numbersign, XKB_KEY_dollar, XKB_KEY_percent, XKB_KEY_asciicircum,
+			XKB_KEY_ampersand, XKB_KEY_asterisk, XKB_KEY_parenleft };
+		return SHIFTED[b->sym - XKB_KEY_1] == sym;
+	}
+	return false;
+}
+
 static void shell_conf_defaults(struct shell_conf *c)
 {
 	for (int i = 0; i < DESK_STD_COUNT; i++) {
@@ -10365,6 +10609,7 @@ static void shell_conf_defaults(struct shell_conf *c)
 	c->screen_off = 10;
 	c->lock_screen_off = true;
 	c->workspaces = 2;
+	c->workspace_keys = 0;
 	c->tap_click = true;
 	c->natural_scroll = false;
 	c->natural_wheel = false;
@@ -10437,6 +10682,24 @@ static bool conf_other(struct shell_conf *c, const char *path, const char *key, 
 			wlr_log(WLR_ERROR, "%s: workspaces is 1 to 9, not \"%s\"", path, val);
 		}
 		return true;
+	}
+	if (!strcmp(key, "workspace_keys")) {
+		if (!strcasecmp(val, "super") || !strcasecmp(val, "logo")) {
+			c->workspace_keys = 0;
+		} else if (!strcasecmp(val, "alt")) {
+			c->workspace_keys = 1;
+		} else {
+			wlr_log(WLR_ERROR, "%s: workspace_keys is super or alt, not \"%s\"", path, val);
+		}
+		return true;
+	}
+	if (!strncmp(key, "workspace_go_", 13) && key[13] >= '1' && key[13] <= '9'
+		&& key[14] == '\0') {
+		return ws_parse_binding(path, key, val, &c->ws_go[key[13] - '0']);
+	}
+	if (!strncmp(key, "workspace_send_", 15) && key[15] >= '1' && key[15] <= '9'
+		&& key[16] == '\0') {
+		return ws_parse_binding(path, key, val, &c->ws_send[key[15] - '0']);
 	}
 	if (!strcmp(key, "motion")) {
 		if (!strcasecmp(val, "brisk")) {
@@ -12362,6 +12625,28 @@ static void focus_next(struct desk_server *server)
 	wlr_seat_keyboard_notify_clear_focus(server->seat);
 }
 
+/* Workspaces are global, but a hand on a screen beside the desk's expects
+ * the window there to take the keys. Choose the most recently used window
+ * on the screen under the pointer when the switch was asked for; if there
+ * is none there, the global choice is as it always was. */
+static void focus_workspace(struct desk_server *server)
+{
+	struct wlr_output *out = server->ws_focus_out;
+	server->ws_focus_out = NULL;
+	if (out && wlr_output_layout_get(server->output_layout, out)) {
+		struct desk_toplevel *view;
+		wl_list_for_each(view, &server->toplevels, link) {
+			if (view->sheet.phase == SHEET_IDLE && view->scene_tree
+				&& view->scene_tree->node.enabled && !view->unmanaged
+				&& view_takes_keys(view) && view_screen(view) == out) {
+				focus_toplevel(view);
+				return;
+			}
+		}
+	}
+	focus_next(server);
+}
+
 /* The window on top that is on the virtual desk that is up, and out to be
  * seen: what a key that means "the window" is for. */
 static struct desk_toplevel *view_top_active(struct desk_server *server)
@@ -12441,7 +12726,8 @@ static void pan_ensure(struct desk_server *server)
 static bool pan_can_start(const struct desk_server *server)
 {
 	return server->scene && server->desk_w >= 8 && server->desk_h >= 8
-		&& !server->pan_moving && !server->grabbed
+		&& !server->pan_moving && !server->ws_fade_moving && !server->view_fade_moving
+		&& !server->grabbed
 		&& server->drawer_t <= 0.004 && !server->drawer_moving
 		&& server->shelf_t <= 0.0005 && !server->shelf_moving
 		&& server->cc_t <= 0.0005 && !server->cc_moving
@@ -12500,6 +12786,7 @@ static bool pan_start(struct desk_server *server, int ws)
 	wl_list_for_each(view, &server->toplevels, link) {
 		view_visibility_apply(view);
 	}
+	base_visibility_apply(server);
 	server_schedule_frames(server);
 	return true;
 }
@@ -12528,18 +12815,20 @@ static void pan_finish(struct desk_server *server)
 			view_visibility_apply(view);
 		}
 	}
+	base_visibility_apply(server);
 	fullscreen_layer_order(server);
 	views_above_raise(server);
 	struct desk_toplevel *focused = view_of_surface(server,
 		server->seat->keyboard_state.focused_surface);
 	if (focused && !view_ws_active(focused)) {
 		view_set_activated(focused, false);
-		focus_next(server);
+		focus_workspace(server);
 	}
 	if (server->grabbed && !view_ws_active(server->grabbed)) {
 		reset_cursor_mode(server);
 	}
 	idle_hold_update(server);
+	clock_publish(server);
 	server_schedule_frames(server);
 	wlr_log(WLR_INFO, "virtual desk %d of %d", ws, server->ws_count);
 }
@@ -12576,9 +12865,212 @@ static void pan_tick(struct desk_server *server)
 		desk_room_set_desk(server->pan_to);
 		desktop_paint(server);
 		server->pan_switched = 1;
+		clock_publish(server);
 	}
 	if (u >= 1.0) {
 		pan_finish(server);
+		return;
+	}
+	server_schedule_frames(server);
+}
+
+static void ws_fade_hide(struct desk_server *server)
+{
+	if (server->ws_fade) {
+		wlr_scene_node_set_enabled(&server->ws_fade->node, false);
+	}
+}
+
+static void ws_fade_finish(struct desk_server *server)
+{
+	if (!server->ws_fade_moving) {
+		return;
+	}
+	int was = server->ws_fade_from, ws = server->ws_fade_to;
+	server->ws_fade_moving = 0;
+	ws_fade_hide(server);
+	if (!server->ws_fade_switched && ws >= 1) {
+		server->ws_active = ws;
+	}
+	if (ws >= 1) {
+		struct desk_toplevel *view;
+		wl_list_for_each(view, &server->toplevels, link) {
+			if (view->ws == was || view->ws == ws || view->ime_popup) {
+				view_visibility_apply(view);
+			}
+		}
+		base_visibility_apply(server);
+		fullscreen_layer_order(server);
+		views_above_raise(server);
+		focus_workspace(server);
+		if (server->grabbed && !view_ws_active(server->grabbed)) {
+			reset_cursor_mode(server);
+		}
+		idle_hold_update(server);
+		clock_publish(server);
+	}
+	server->ws_fade_to = 0;
+	server_schedule_frames(server);
+	wlr_log(WLR_INFO, "virtual desk %d of %d", server->ws_active, server->ws_count);
+}
+
+static void ws_fade_tick(struct desk_server *server)
+{
+	if (!server->ws_fade_moving) {
+		return;
+	}
+	double u = clampf_d((monotonic_sec() - server->ws_fade_start) / server->ws_fade_dur, 0, 1);
+	server->ws_fade_t = u;
+	double in = clampf_d(u / 0.35, 0.0, 1.0);
+	double out = clampf_d((u - 0.65) / 0.35, 0.0, 1.0);
+	double a = in * (1.0 - out) * 0.18;
+	if (server->desk_w < 8 || server->desk_h < 8) {
+		a = 0.0;
+	}
+	if (a > 0.004) {
+		if (!server->ws_fade) {
+			struct desk_buf *buf = buf_create(16, 16);
+			cairo_set_source_rgb(buf->cr, 0.96, 0.95, 0.92);
+			cairo_paint(buf->cr);
+			scene_put(&server->ws_fade, server->layer_top, buf, 0, 0, NULL);
+			if (server->ws_fade) {
+				server->ws_fade->point_accepts_input = shadow_accepts;
+			}
+		}
+		if (server->ws_fade) {
+			wlr_scene_buffer_set_dest_size(server->ws_fade, server->desk_w, server->desk_h);
+			wlr_scene_buffer_set_opacity(server->ws_fade, (float)a);
+			wlr_scene_node_set_enabled(&server->ws_fade->node, true);
+			wlr_scene_node_raise_to_top(&server->ws_fade->node);
+		}
+	} else {
+		ws_fade_hide(server);
+	}
+	if (!server->ws_fade_switched && u >= 0.50) {
+		int was = server->ws_fade_from, ws = server->ws_fade_to;
+		server->ws_active = ws;
+		struct desk_toplevel *view;
+		wl_list_for_each(view, &server->toplevels, link) {
+			if (view->ws == was || view->ws == ws || view->ime_popup) {
+				view_visibility_apply(view);
+			}
+		}
+		base_visibility_apply(server);
+		fullscreen_layer_order(server);
+		views_above_raise(server);
+		struct desk_toplevel *focused = view_of_surface(server,
+			server->seat->keyboard_state.focused_surface);
+		if (focused && !view_ws_active(focused)) {
+			view_set_activated(focused, false);
+			focus_next(server);
+		}
+		if (server->grabbed && !view_ws_active(server->grabbed)) {
+			reset_cursor_mode(server);
+		}
+		idle_hold_update(server);
+		clock_publish(server);
+		server->ws_fade_switched = 1;
+	}
+	if (u >= 1.0) {
+		ws_fade_finish(server);
+		return;
+	}
+	server_schedule_frames(server);
+}
+
+static bool ws_fade_start(struct desk_server *server, int ws)
+{
+	if (!pan_can_start(server)) {
+		return false;
+	}
+	server->ws_fade_from = server->ws_active;
+	server->ws_fade_to = ws;
+	server->ws_fade_t = 0.0;
+	server->ws_fade_start = monotonic_sec();
+	server->ws_fade_dur = 0.22;
+	server->ws_fade_moving = 1;
+	server->ws_fade_switched = 0;
+	struct desk_toplevel *focused = view_of_surface(server,
+		server->seat->keyboard_state.focused_surface);
+	if (focused) {
+		view_set_activated(focused, false);
+	}
+	focus_next(server);
+	base_visibility_apply(server);
+	if (server->grabbed) {
+		reset_cursor_mode(server);
+	}
+	server_schedule_frames(server);
+	return true;
+}
+
+static void view_fade_hide(struct desk_server *server)
+{
+	if (server->view_fade) {
+		wlr_scene_node_set_enabled(&server->view_fade->node, false);
+	}
+}
+
+static void view_fade_finish(struct desk_server *server)
+{
+	if (!server->view_fade_moving) {
+		return;
+	}
+	server->view_fade_moving = 0;
+	server->view_fade_action = 0;
+	server->view_fade_switched = 0;
+	view_fade_hide(server);
+	server_schedule_frames(server);
+}
+
+static void view_fade_tick(struct desk_server *server)
+{
+	if (!server->view_fade_moving) {
+		return;
+	}
+	double u = clampf_d((monotonic_sec() - server->view_fade_start)
+		/ server->view_fade_dur, 0, 1);
+	double in = clampf_d(u / 0.34, 0.0, 1.0);
+	double out = clampf_d((u - 0.34) / 0.46, 0.0, 1.0);
+	double a = in * (1.0 - out) * 0.45;
+	if (server->desk_w < 8 || server->desk_h < 8) {
+		a = 0.0;
+	}
+	if (a > 0.004) {
+		if (!server->view_fade) {
+			struct desk_buf *buf = buf_create(16, 16);
+			cairo_set_source_rgb(buf->cr, 0.96, 0.95, 0.92);
+			cairo_paint(buf->cr);
+			scene_put(&server->view_fade, server->layer_top, buf, 0, 0, NULL);
+			if (server->view_fade) {
+				server->view_fade->point_accepts_input = shadow_accepts;
+			}
+		}
+		if (server->view_fade) {
+			wlr_scene_buffer_set_dest_size(server->view_fade, server->desk_w,
+				server->desk_h);
+			wlr_scene_buffer_set_opacity(server->view_fade, (float)a);
+			wlr_scene_node_set_enabled(&server->view_fade->node, true);
+			wlr_scene_node_raise_to_top(&server->view_fade->node);
+		}
+	} else {
+		view_fade_hide(server);
+	}
+	if (!server->view_fade_switched && u >= 0.34) {
+		int action = server->view_fade_action;
+		server->view_fade_switched = 1;
+		server->view_fade_applying = 1;
+		if (action == VIEW_FADE_SHELF) {
+			shelf_toggle(server);
+		} else if (action == VIEW_FADE_CONSOLE) {
+			console_toggle(server);
+		} else if (action == VIEW_FADE_POST) {
+			post_toggle(server);
+		}
+		server->view_fade_applying = 0;
+	}
+	if (u >= 1.0) {
+		view_fade_finish(server);
 		return;
 	}
 	server_schedule_frames(server);
@@ -12591,14 +13083,23 @@ static void workspace_set(struct desk_server *server, int ws)
 	if (server->ws_count < 1) {
 		server->ws_count = 1;
 	}
-	if (ws < 1 || ws > server->ws_count || ws == server->ws_active || server->pan_moving) {
+	if (ws < 1 || ws > server->ws_count || ws == server->ws_active || server->pan_moving
+		|| server->ws_fade_moving || server->view_fade_moving) {
 		return;
 	}
 	int was = server->ws_active;
 	bool other_desk = (was > 1) != (ws > 1);
+	server->ws_focus_out = NULL;
+	if (server->cursor && server->abs_seen
+		&& real_sec() - server->pointer_seen_at < 20.0) {
+		server->ws_focus_out = screen_at(server, server->cursor->x, server->cursor->y);
+	}
 	if (other_desk && pan_start(server, ws)) {
 		/* The film ends by calling pan_finish, which puts up the windows
 		 * of this desk and takes the keyboard there. */
+		return;
+	}
+	if (!other_desk && ws_fade_start(server, ws)) {
 		return;
 	}
 	server->ws_active = ws;
@@ -12609,13 +13110,14 @@ static void workspace_set(struct desk_server *server, int ws)
 			view_visibility_apply(view);
 		}
 	}
+	base_visibility_apply(server);
 	fullscreen_layer_order(server);
 	views_above_raise(server);
 	struct desk_toplevel *focused = view_of_surface(server,
 		server->seat->keyboard_state.focused_surface);
 	if (focused && !view_ws_active(focused)) {
 		view_set_activated(focused, false);
-		focus_next(server);
+		focus_workspace(server);
 	}
 	if (server->grabbed && !view_ws_active(server->grabbed)) {
 		reset_cursor_mode(server);
@@ -12624,6 +13126,7 @@ static void workspace_set(struct desk_server *server, int ws)
 	if (other_desk && server->scene && server->desk_w >= 8 && server->desk_h >= 8) {
 		desktop_paint(server);
 	}
+	clock_publish(server);
 	server_schedule_frames(server);
 	wlr_log(WLR_INFO, "virtual desk %d of %d", ws, server->ws_count);
 }
@@ -12687,8 +13190,10 @@ static void workspace_apply(struct desk_server *server)
 		views_above_raise(server);
 	}
 	if (moved) {
-		focus_next(server);
+		focus_workspace(server);
 	}
+	base_visibility_apply(server);
+	clock_publish(server);
 }
 
 /* The frame's buffer reaches this far past the paper: only far enough
@@ -14976,7 +15481,7 @@ static void desk_relayout(struct desk_server *server)
 	book_kept_forget(server);
 
 	/* the traced moves, which are one strip of frames at one size */
-	for (int i = 0; i < DESK_VIEW_COUNT; i++) {
+	for (int i = 0; i < DESK_FILM_COUNT; i++) {
 		if (server->film_a[i]) {
 			wlr_scene_node_destroy(&server->film_a[i]->node);
 			server->film_a[i] = NULL;
@@ -15086,10 +15591,14 @@ static void views_prewarm(struct desk_server *server)
 			[DESK_VIEW_CONSOLE] = server->layer_console,
 			[DESK_VIEW_POST] = server->layer_post,
 		};
-		for (int v = 0; v < DESK_VIEW_COUNT; v++) {
-			if (!server->film_a[v]) {
-				film_ensure(server, v, layer[v]);
-				if (server->film_a[v]) {
+		for (int f = 0; f < DESK_FILM_COUNT; f++) {
+			if (DESK_FILM_B(f) && server->conf.workspaces < 2) {
+				continue;
+			}
+			int v = DESK_FILM_VIEW(f);
+			if (!server->film_a[f]) {
+				film_ensure(server, f, layer[v]);
+				if (server->film_a[f]) {
 					return;   /* one a tick */
 				}
 			}
@@ -15240,6 +15749,9 @@ static void clock_publish(struct desk_server *server)
 	st.media_down = server->clk.media_down;
 	st.camera = desk_camera_state();
 	st.mic = desk_mic_state();
+	st.workspace = server->pan_moving && server->pan_switched ? server->pan_to
+		: server->ws_active;
+	st.workspaces = server->ws_count;
 	st.show = server->show;
 	st.show_t = server->show ? real_sec() - server->show_t0 : 0.0;
 	{
@@ -17009,6 +17521,16 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 	if (card_keys(server, sym)) {
 		return true;
 	}
+	for (int ws = 1; ws <= 9; ws++) {
+		if (ws_binding_match(&server->conf.ws_go[ws], sym, mods)) {
+			workspace_set(server, ws);
+			return true;
+		}
+		if (ws_binding_match(&server->conf.ws_send[ws], sym, mods)) {
+			workspace_send(server, ws);
+			return true;
+		}
+	}
 	if (post_up(server)) {
 		if (sym == XKB_KEY_Escape) {
 			post_toggle(server);
@@ -17073,7 +17595,8 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 			}
 		}
 	}
-	if (mods & WLR_MODIFIER_LOGO) {
+	uint32_t ws_mod = server->conf.workspace_keys == 1 ? WLR_MODIFIER_ALT : WLR_MODIFIER_LOGO;
+	if (mods & ws_mod) {
 		int ws = workspace_digit(sym);
 		if (ws) {
 			if (mods & WLR_MODIFIER_SHIFT) {
@@ -17083,6 +17606,8 @@ static bool handle_keybinding(struct desk_server *server, xkb_keysym_t sym, uint
 			}
 			return true;
 		}
+	}
+	if (mods & WLR_MODIFIER_LOGO) {
 		switch (sym) {
 		case XKB_KEY_Return:
 			terminal_open();
@@ -20998,6 +21523,7 @@ static void desk_hover_off(struct desk_server *server)
 static void process_cursor_motion(struct desk_server *server, uint32_t time)
 {
 	desk_sound_awake();
+	server->pointer_seen_at = real_sec();
 	if (locked(server)) {
 		/* at the door: nothing behind it sees the pointer; the key can
 		 * be taken hold of */
@@ -21934,13 +22460,13 @@ static void desk_follow(struct desk_server *server)
 	int which = -1;
 	double t = 1.0;
 	if (server->shelf_moving) {
-		which = DESK_VIEW_SHELF;
+		which = film_key_for_view(server, DESK_VIEW_SHELF);
 		t = server->shelf_t;
 	} else if (server->cc_moving) {
-		which = DESK_VIEW_CONSOLE;
+		which = film_key_for_view(server, DESK_VIEW_CONSOLE);
 		t = server->cc_t;
 	} else if (server->pb_moving) {
-		which = DESK_VIEW_POST;
+		which = film_key_for_view(server, DESK_VIEW_POST);
 		t = server->pb_t;
 	}
 	int dx = 0, dy = 0;
@@ -22031,6 +22557,8 @@ static void output_frame_work(struct desk_server *server)
 	drawer_tick(server);
 	drawer_slide_tick(server);
 	pan_tick(server);
+	ws_fade_tick(server);
+	view_fade_tick(server);
 	shelf_tick(server);
 	console_tick(server);
 	post_tick(server);
@@ -23842,7 +24370,9 @@ static void usage(const char *argv0)
 		"  Alt/Super+Tab   cycle windows\n"
 		"  Super+F         whole screen / back\n"
 		"  Super+D         open / close drawer\n"
-		"  Super+M         fold / unfold paper\n", argv0);
+		"  Super+M         fold / unfold paper\n"
+		"  Super/Alt+1..9  virtual desk (workspace_keys)\n"
+		"  +Shift          send the focused window there and follow\n", argv0);
 }
 
 /* Only one of us.
@@ -24022,6 +24552,7 @@ int main(int argc, char **argv)
 	server.headless_w = 1600;
 	server.headless_h = 1000;
 	server.screenshot_delay_ms = 2500;
+	server.pointer_seen_at = -1e9;
 	drawer_load(&server);
 	shell_conf_poll(&server);
 	/* the room starts dark, and the clock counts it being made */

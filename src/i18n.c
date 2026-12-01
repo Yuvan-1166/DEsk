@@ -560,6 +560,45 @@ static const char *const WORDS[][DESK_LANG_COUNT] = {
 		"El reloj del escritorio y la hora de las cartas.",
 		"L’horloge du bureau et l’heure des lettres.",
 		"Die Uhr auf dem Schreibtisch und die Uhrzeit auf Briefen." },
+	{ "Workspaces", "ワークスペース", "工作区", "작업 공간", "Espacios de trabajo", "Espaces de travail", "Arbeitsflächen" },
+	{ "How many virtual desks there are. 1 stays on the one desk. More than 1 keeps the "
+		"first desk on workspace 1 and puts the rest on a second desk; 1..9 goes there with "
+		"the workspace key.",
+		"仮想の机の数です。1 なら机は 1 つのままです。2 以上では、ワークスペース 1 は"
+		"最初の机に、残りは 2 つ目の机に置かれます。1..9 はワークスペースのキーと"
+		"一緒に押します。",
+		"虚拟桌面的数量。1 表示只使用一张桌子。大于 1 时，工作区 1 保留在第一张桌子上，"
+		"其余工作区放在第二张桌子上；1..9 与工作区按键组合切换过去。",
+		"가상 책상의 수입니다. 1이면 책상 하나만 사용합니다. 1보다 크면 작업 공간 1은 "
+		"첫 번째 책상에 두고 나머지는 두 번째 책상에 둡니다. 1..9는 작업 공간 키와 "
+		"함께 누릅니다.",
+		"Cuántos escritorios virtuales hay. 1 se queda en un solo escritorio. Más de 1 "
+		"mantiene el primer escritorio en el espacio 1 y pone el resto en un segundo "
+		"escritorio; 1..9 va allí con la tecla de espacios de trabajo.",
+		"Le nombre de bureaux virtuels. 1 reste sur un seul bureau. Plus de 1 garde le "
+		"premier bureau sur l’espace 1 et met les autres sur un second bureau ; 1..9 y va "
+		"avec la touche des espaces de travail.",
+		"Wie viele virtuelle Schreibtische es gibt. 1 bleibt bei einem Schreibtisch. Mehr als "
+		"1 lässt den ersten Schreibtisch auf Arbeitsfläche 1 und legt die übrigen auf einen "
+		"zweiten Schreibtisch; 1..9 wechselt mit der Arbeitsflächen-Taste dorthin." },
+	{ "Workspace keys", "ワークスペースのキー", "工作区按键", "작업 공간 키",
+		"Teclas de espacios de trabajo", "Touches des espaces de travail",
+		"Arbeitsflächen-Tasten" },
+	{ "Super", "Super", "Super", "Super", "Super", "Super", "Super" },
+	{ "Alt", "Alt", "Alt", "Alt", "Alt", "Alt", "Alt" },
+	{ "Which key goes with 1..9 to visit a workspace. Add Shift to send the focused "
+		"window there too.",
+		"1..9 と一緒に押してワークスペースを移動するキーです。Shift も押すと、"
+		"フォーカス中のウィンドウも送ります。",
+		"与 1..9 组合切换工作区的按键；同时按 Shift 会把当前窗口一起发送过去。",
+		"1..9와 함께 눌러 작업 공간을 이동할 키입니다. Shift를 함께 누르면 "
+		"포커스된 창도 같이 보냅니다.",
+		"Qué tecla se usa con 1..9 para ir a un espacio. Añade Mayús para enviar también "
+		"la ventana enfocada.",
+		"Touche utilisée avec 1..9 pour aller à un espace. Ajoutez Maj pour y envoyer "
+		"aussi la fenêtre active.",
+		"Welche Taste mit 1..9 die Arbeitsfläche wechselt. Mit Umschalt wird das aktive "
+		"Fenster mitgenommen." },
 	{ "Language", "言語", "语言", "언어", "Idioma", "Langue", "Sprache" },
 	{ "The words on the desk, and the names programs are filed under.",
 		"机の上の言葉と、プログラムの名前の言語です。",

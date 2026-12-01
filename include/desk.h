@@ -52,7 +52,7 @@ unsigned desk_room_shown(int screen_w, int screen_h);
 void desk_room_desks(int n);
 /* Which desk is on screen: 1 the first, 2..N the second (the workspace
  * number, as the compositor holds it). The desk sheets follow it; the
- * views' films are the first desk's and cut on the second. */
+ * views' films have a key for either desk. */
 void desk_room_set_desk(int desk);
 /* The same for the Control Panel's view: the serial of the room its set is
  * traced in, 0 until that has landed. What is drawn of the set is drawn for
@@ -435,9 +435,24 @@ void desk_draw_sheet_flight(cairo_t *cr, cairo_surface_t *sheet,
 enum { DESK_VIEW_SHELF = 0, DESK_VIEW_CONSOLE, DESK_VIEW_POST,
 	DESK_VIEW_COUNT };
 
+/* A film's key is a view plus whether it starts from the second desk. The
+ * settled views are still the first desk's; a B film only starts there. */
+enum {
+	DESK_FILM_SHELF = DESK_VIEW_SHELF,
+	DESK_FILM_CONSOLE = DESK_VIEW_CONSOLE,
+	DESK_FILM_POST = DESK_VIEW_POST,
+	DESK_FILM_SHELF_B = DESK_VIEW_COUNT + DESK_VIEW_SHELF,
+	DESK_FILM_CONSOLE_B = DESK_VIEW_COUNT + DESK_VIEW_CONSOLE,
+	DESK_FILM_POST_B = DESK_VIEW_COUNT + DESK_VIEW_POST,
+	DESK_FILM_COUNT = 2 * DESK_VIEW_COUNT
+};
+#define DESK_FILM_VIEW(k) ((k) % DESK_VIEW_COUNT)
+#define DESK_FILM_B(k) ((k) >= DESK_VIEW_COUNT)
+#define DESK_FILM_KEY(view, b) ((b) ? DESK_VIEW_COUNT + (view) : (view))
+
 /* The traced move between the desk and one of the things on it, as one
  * strip of frames stacked vertically. Frame 0 is the desk, the last is
- * whatever you were looking at. */
+ * whatever you were looking at. `which` is a DESK_FILM_* key. */
 bool desk_tilt_film(int w, int h, int which, cairo_surface_t **strip,
 	int *frames, int *fw, int *fh);
 /* The traced move between the first and second desks. Its frame 0 is the
@@ -1098,6 +1113,8 @@ struct desk_clock_state {
 	char ime[16];                         /* the input method's mark, or "" */
 	int camera;                           /* -1 no camera, 0 not in use, 1 in use */
 	int mic;                              /* and the same for a microphone */
+	int workspace;                        /* the virtual desk up, 1..workspaces */
+	int workspaces;                       /* total; 1 leaves the badge off */
 	int show;                             /* a day being kept (DESK_SHOW_*), or 0 */
 	double show_t;                        /* how far into it, seconds */
 	int year;                             /* the year it is, to say so */

@@ -28,6 +28,7 @@ uniform vec3 u_eye, u_ww, u_uu, u_vv;
 uniform vec2 u_fov;
 uniform int u_layer;
 uniform int u_desks;
+uniform int u_bfilm;
 uniform float u_open, u_cc_out, u_pb_open;
 uniform float u_zf, u_aspect, u_sh_hx, u_hx;
 
@@ -1284,9 +1285,9 @@ hit3 scene_map(vec3 p)
 		h = hmin3(h, map_post(p));
 	}
 	h = hmin3(h, map_desk(p));
-	if (u_desks > 1 && u_layer <= 2) {
+	if (u_desks > 1 && (u_layer <= 2 || u_bfilm != 0)) {
 		vec3 pb = p - vec3(RM_DESK_B_X, 0.0, 0.0);
-		if (u_layer == 1) {
+		if (u_layer == 1 || u_bfilm != 0) {
 			h = hmin3(h, map_console(pb));
 			h = hmin3(h, map_post(pb));
 		}

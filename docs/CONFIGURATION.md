@@ -51,11 +51,22 @@ One `key = value` per line; `#` starts a comment.
 | `graphics` | `ultra`, `high`, `medium`, `low`, `2d` | `high` (`2d` when the screen is drawn on the CPU) | How much is drawn. |
 | `motion` | `brisk`, `normal`, `gentle` | `normal` | How long movements take. |
 | `camera_bounce` | `normal`, `low`, `off` | `normal` | How far the view swings past and settles. |
-| `workspaces` | `1` to `9` | `2` | Virtual desks. `Super+1..N` goes to one; `Super+Shift+1..N` sends the window with the keys and follows. Workspace 1 is the first desk; 2..N are on the second desk. `1` keeps everything on the one desk. |
+| `workspaces` | `1` to `9` | `2` | Virtual desks. Workspace 1 is the first desk; 2..N are on the second desk. `1` keeps everything on the one desk. |
+| `workspace_keys` | `super`, `alt` | `super` | Modifier for `1..N`: `Super+1..N` (default) or `Alt+1..N` goes to a workspace; adding Shift sends the focused window there and follows. |
+| `workspace_go_1` … `workspace_go_9` | a key chord, or `off` | unset | Exact key for going to that workspace, e.g. `Alt+F2`. Overrides the digit binding for that workspace only. |
+| `workspace_send_1` … `workspace_send_9` | a key chord, or `off` | unset | Exact key for sending the focused window to that workspace, e.g. `Alt+Shift+F3`. |
 | `language` | `auto`, `en`, `ja`, `zh`, `ko`, `es`, `fr`, `de` | `auto` | The desk's words and the names programs are filed under. `auto` follows `LC_ALL`, `LC_MESSAGES`, `LANG`. |
 | `clock` | `24h`, `12h` | `24h` | |
 | `lights_at_login` | `yes`, `no` | `yes` | The room starts dark and the lamp comes up as it is made. |
 | `celebrations` | `yes`, `no` | `yes` | The door and clock on certain days (not in Shell Settings). |
+
+A workspace chord is a list of modifier names and one xkb key name joined by
+`+`, for example `Super+1`, `Alt+Shift+F3` or `Ctrl+Alt+Page_Up`. Modifiers are
+`shift`, `ctrl`/`control`, `alt` (also `mod1`), `super`/`logo`/`meta`/`win`
+(also `mod4`), `caps`, `num`/`mod2`, `mod3` and `mod5`; the whole chord must
+match. Letters match in either case and digits match their shifted face. Write
+`off` to clear one. These are config-only keys; Shell Settings keeps the
+simpler `workspace_keys` choice.
 
 ### Screen
 

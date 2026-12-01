@@ -503,8 +503,8 @@ GPU's to trace.
 | `Super+C` | the Control Panel |
 | `Super+N` | the post box |
 | `Super+F` | the focused window on the whole screen, and back (games) |
-| `Super+1..9` | go to a virtual desk (see `workspaces` in `shell.conf`) |
-| `Super+Shift+1..9` | send the focused window to a virtual desk and follow it |
+| `Super+1..9` (`Alt+1..9`) | go to a virtual desk (see `workspaces`, `workspace_keys`, `workspace_go_*` and `workspace_send_*` in `shell.conf`) |
+| `Super+Shift+1..9` (`Alt+Shift+1..9`) | send the focused window to a virtual desk and follow it |
 | `Alt+Tab` / `Super+Tab` / `Alt+F1` | cycle windows (one on the whole screen goes back to its sheet first) |
 | `Esc` | back to the desk |
 | brightness keys | the screen's backlight (or, with none, the lamp) |
